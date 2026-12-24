@@ -83,8 +83,9 @@ jobs:
   xcode16:
     name: Build and test with the oldest supported toolchain (macOS 15 runner, Xcode 16.4)
     # Both READMEs say Xcode 16.4 or later, and the demo CI runs on macos-15, so the library
-    # must compile and pass there too, not only on the newest compiler.
-    needs: ios
+    # must compile and pass there too, not only on the newest compiler. It waits only for the
+    # macOS job (not the iOS job), so a missing iOS runner cannot keep this check from running.
+    needs: macos
     runs-on: macos-15
     timeout-minutes: 30
     steps:
