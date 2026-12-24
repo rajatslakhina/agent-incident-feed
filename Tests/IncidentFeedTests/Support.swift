@@ -1,0 +1,133 @@
+import Foundation
+import XCTest
+@testable import IncidentFeed
+
+/// A clock the test moves by hand.
+final class ManualClock: @unchecked Sendable {
+    // `@unchecked Sendable` is safe: `value` is only touched while `lock` is held.
+    private let lock = NSLock()
+    private var value: UInt64
+
+    init(_ start: UInt64 = 1_000) { value = start }
+
+    var now: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set(_ ms: UInt64) {
+        lock.lock()
+        value = ms
+        lock.unlock()
+    }
+
+    func advance(_ ms: UInt64) {
+        lock.lock()
+        value += ms
+        lock.unlock()
+    }
+
+    var closure: @Sendable () -> UInt64 { { [self] in self.now } }
+}
+
+func occurrence(_ signature: String = "GET api.example.com/users/{n} 503", kind: IncidentKind = .serverError, at ms: UInt64) -> Occurrence {
+    Occurrence(
+        fingerprint: IncidentFingerprint.of(kind: kind, site: "Loader.fetch", signature: signature),
+        kind: kind, site: "Loader.fetch", signature: signature, attributes: [:], atMs: ms
+    )
+}
+
+func storm(count: Int) -> IncidentReport {
+    IncidentReport.serverError(site: "Loader.fetch", method: "GET", url: "https://api.example.com/users/\(count)?token=abc", status: 503)
+}
+
+/// Reads up to `count` events from a stream, giving up after `seconds`. Two unstructured tasks race
+/// for a once-continuation, so a stream that never yields fails the test instead of hanging it.
+func collect(_ stream: AsyncStream<AgentEvent>, count: Int, seconds: Double = 5) async -> [AgentEvent] {
+    let box = OnceBox()
+    return await withCheckedContinuation { (continuation: CheckedContinuation<[AgentEvent], Never>) in
+        box.set(continuation)
+        Task {
+            var out: [AgentEvent] = []
+            for await event in stream {
+                out.append(event)
+                if out.count >= count { break }
+            }
+            box.resume(out)
+        }
+        Task {
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            box.resume([])
+        }
+    }
+}
+
+/// True if the stream finishes within `seconds`, false on timeout. Bounded the same way as `collect`.
+func streamEnds(_ stream: AsyncStream<AgentEvent>, seconds: Double = 3) async -> Bool {
+    let box = OnceBox()
+    let events = await withCheckedContinuation { (continuation: CheckedContinuation<[AgentEvent], Never>) in
+        box.set(continuation)
+        Task {
+            for await _ in stream {}
+            box.resume([])
+        }
+        Task {
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            box.resume([AgentEvent(epoch: UUID(), sequence: 0, kind: .hang, fingerprint: "timeout", site: "", signature: "", attributes: [:], occurrences: 0, firstSeenMs: 0, lastSeenMs: 0, reason: .opened, intakeDropsSincePreviousEvent: 0)])
+        }
+    }
+    return events.isEmpty
+}
+
+final class OnceBox: @unchecked Sendable {
+    // `@unchecked Sendable` is safe: both vars are only touched while `lock` is held.
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<[AgentEvent], Never>?
+    private var done = false
+
+    func set(_ continuation: CheckedContinuation<[AgentEvent], Never>) {
+        lock.lock()
+        self.continuation = continuation
+        lock.unlock()
+    }
+
+    func resume(_ value: [AgentEvent]) {
+        lock.lock()
+        let pending = done ? nil : continuation
+        done = true
+        continuation = nil
+        lock.unlock()
+        pending?.resume(returning: value)
+    }
+}
+
+/// A deliberately broken coalescer: it reports the first occurrence and silently forgets every
+/// repeat. Used to prove `OccurrenceAudit` catches a lossy implementation.
+struct LossyCoalescer: IncidentCoalescing {
+    private var seen: Set<IncidentFingerprint> = []
+    var trackedCount: Int { seen.count }
+
+    mutating func ingest(_ occurrence: Occurrence) -> [Emission] {
+        guard seen.insert(occurrence.fingerprint).inserted else { return [] }
+        return [Emission(fingerprint: occurrence.fingerprint, kind: occurrence.kind, site: occurrence.site, signature: occurrence.signature, attributes: occurrence.attributes, occurrences: 1, firstSeenMs: occurrence.atMs, lastSeenMs: occurrence.atMs, reason: .opened)]
+    }
+
+    mutating func sweep(nowMs: UInt64) -> [Emission] { [] }
+    mutating func flushAll() -> [Emission] { [] }
+}
+
+/// A deliberately broken coalescer that counts every repeat twice.
+struct DoubleCountingCoalescer: IncidentCoalescing {
+    var inner = WindowCoalescer(windowMs: 1_000)
+    var trackedCount: Int { inner.trackedCount }
+
+    mutating func ingest(_ occurrence: Occurrence) -> [Emission] { inner.ingest(occurrence).map(Self.double) }
+    mutating func sweep(nowMs: UInt64) -> [Emission] { inner.sweep(nowMs: nowMs).map(Self.double) }
+    mutating func flushAll() -> [Emission] { inner.flushAll().map(Self.double) }
+
+    static func double(_ e: Emission) -> Emission {
+        guard e.reason != .opened else { return e }
+        return Emission(fingerprint: e.fingerprint, kind: e.kind, site: e.site, signature: e.signature, attributes: e.attributes, occurrences: e.occurrences * 2, firstSeenMs: e.firstSeenMs, lastSeenMs: e.lastSeenMs, reason: e.reason)
+    }
+}

@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Flip-and-delete mutation check for IncidentFeed.
+
+Each mutant replaces one exact snippet in one source file, builds the package and its tests
+(`swift build --build-tests`), runs `swift test`, and restores the file. A mutant is killed only
+when it builds and at least one test fails (a trap counts: the test process fails). A mutant that
+does not compile is reported as BUILD-FAIL, not as a kill, because it proves nothing about the
+tests. The script first checks that every pattern occurs exactly once (exit 1 otherwise), and
+exits 1 if any mutant survives, times out or fails to build, so it can gate a commit.
+
+Not mutated, because no input can tell the mutant apart from the original (equivalent):
+  - `now >= start ? now - start : 0` -> `now > start ...` in WindowCoalescer.elapsed (both give 0
+    when now == start).
+  - removing `guard !drainScheduled` in Intake.offer (extra drains of an empty queue publish nothing).
+  - `case .terminated: subscribers[id] = nil` (the termination handler removes the same entry).
+  - the seconds-to-milliseconds factor in MonotonicClock.live (a test would have to sleep for
+    over a second per run; the attoseconds factor is mutated instead).
+
+Run it in a clean clone of the commit, never in a working tree someone is building from:
+    git clone --quiet . /tmp/mut && cd /tmp/mut && python3 scripts/mutation-test.py
+"""
+import pathlib
+import subprocess
+import sys
+import time
+
+S = "Sources/IncidentFeed/"
+MUTANTS = [
+    # (file, original, mutant, what it breaks)
+    (S + "Incident.swift", "bytes.append(contentsOf: kind.rawValue.utf8)\n        bytes.append(0x1F)\n", "bytes.append(contentsOf: kind.rawValue.utf8)\n", "kind/site separator"),
+    (S + "Incident.swift", "bytes.append(0x1F)\n        bytes.append(contentsOf: signature.utf8)", "bytes.append(contentsOf: signature.utf8)", "site/signature separator"),
+    (S + "Incident.swift", "hash ^= UInt64(byte)", "hash ^= UInt64(byte) &+ 1", "FNV xor step"),
+    (S + "Incident.swift", "hash = hash &* 0x0000_0100_0000_01B3", "hash = hash &* 0x0000_0100_0000_01B5", "FNV prime"),
+    (S + "Incident.swift", "max(0, 16 - digits.count)", "max(0, 15 - digits.count)", "hex padding"),
+    (S + "Incident.swift", "        return overflow ? .max : sum\n", "        return sum\n", "saturating add"),
+    (S + "Redaction.swift", "let rule = rules[key], kept.count < maxAttributes", "let rule = rules[key], kept.count <= maxAttributes", "attribute cap boundary"),
+    (S + "Redaction.swift", "case .urlShape: shaped = URLShape.shape(of: value)", "case .urlShape: shaped = value", "url shape rule"),
+    (S + "Redaction.swift", "case .maskDigits: shaped = String(value.map { (\"0\"...\"9\").contains($0) ? \"#\" : $0 })", "case .maskDigits: shaped = String(value.map { (\"1\"...\"9\").contains($0) ? \"#\" : $0 })", "mask digit range"),
+    (S + "Redaction.swift", "case .control, .format, .lineSeparator,", "case .control, .lineSeparator,", "format scalars (bidi) replaced"),
+    (S + "Redaction.swift", "if bytes + width > maxValueBytes {", "if bytes + width >= maxValueBytes {", "value cap boundary"),
+    (S + "Redaction.swift", "return cut ? String(out) + \"…\" : String(out)", "return String(out)", "cut marker"),
+    (S + "Redaction.swift", "case 0..<0x80: return 1", "case 0...0x80: return 1", "1-byte width boundary"),
+    (S + "Redaction.swift", "case 0x800..<0x10000: return 3", "case 0x800...0x10000: return 3", "3-byte width boundary"),
+    (S + "Redaction.swift", "self.maxValueBytes = max(1, maxValueBytes)", "self.maxValueBytes = max(0, maxValueBytes)", "value cap clamp"),
+    (S + "Redaction.swift", "self.maxAttributes = max(0, maxAttributes)", "self.maxAttributes = maxAttributes", "attribute cap clamp"),
+    (S + "Redaction.swift", "if !scalars.isEmpty, scalars.allSatisfy({ (\"0\"...\"9\").contains($0) })", "if scalars.allSatisfy({ (\"0\"...\"9\").contains($0) })", "empty segment is not a number"),
+    (S + "Redaction.swift", "if !scalars.isEmpty, scalars.allSatisfy({ (\"0\"...\"9\").contains($0) })", "if !scalars.isEmpty, scalars.allSatisfy({ (\"1\"...\"9\").contains($0) })", "number segment digits"),
+    (S + "Redaction.swift", "if UUID(uuidString: segment) != nil { return \"{uuid}\" }", "if UUID(uuidString: segment) == nil { return \"{uuid}\" }", "uuid segment"),
+    (S + "Redaction.swift", "if segment.contains(\"@\") || segment.contains(\"%40\")", "if segment.contains(\"@\")", "encoded email segment"),
+    (S + "Redaction.swift", "if scalars.count >= 16, scalars", "if scalars.count > 16, scalars", "hex length boundary"),
+    (S + "Redaction.swift", "if segment.utf8.count > 32 {", "if segment.utf8.count >= 32 {", "long segment boundary"),
+    (S + "Redaction.swift", "return host.lowercased() + path", "return host + path", "host lowercased"),
+    (S + "Coalescing.swift", "entry.repeats = Saturating.add(entry.repeats, 1)", "entry.repeats = Saturating.add(entry.repeats, 2)", "repeat count"),
+    (S + "Coalescing.swift", "entry.lastSeenMs = max(entry.lastSeenMs, occurrence.atMs)", "entry.lastSeenMs = occurrence.atMs", "last seen never moves back"),
+    (S + "Coalescing.swift", "if entry.firstRepeatMs == nil { entry.firstRepeatMs = occurrence.atMs }", "entry.firstRepeatMs = occurrence.atMs", "first repeat time kept"),
+    (S + "Coalescing.swift", "if entries.count >= maxTracked, let victim", "if entries.count > maxTracked, let victim", "tracking cap boundary"),
+    (S + "Coalescing.swift", "now: nowMs) >= windowMs }", "now: nowMs) > windowMs }", "window close boundary"),
+    (S + "Coalescing.swift", "guard entry.repeats > 0 else { return nil }", "guard entry.repeats >= 0 else { return nil }", "no summary without repeats"),
+    (S + "Coalescing.swift", "            .sorted { ($0.value.openedAtMs, $0.key) < ($1.value.openedAtMs, $1.key) }\n        var out", "            .sorted { ($0.value.openedAtMs, $0.key) > ($1.value.openedAtMs, $1.key) }\n        var out", "sweep order"),
+    (S + "Coalescing.swift", "let all = entries.sorted { ($0.value.openedAtMs, $0.key) < ($1.value.openedAtMs, $1.key) }", "let all = entries.sorted { ($0.value.openedAtMs, $0.key) > ($1.value.openedAtMs, $1.key) }", "flush order"),
+    (S + "Coalescing.swift", "entries.min { ($0.value.lastSeenMs, $0.key) < ($1.value.lastSeenMs, $1.key) }", "entries.max { ($0.value.lastSeenMs, $0.key) < ($1.value.lastSeenMs, $1.key) }", "evict least recently seen"),
+    (S + "Coalescing.swift", "self.windowMs = max(1, windowMs)", "self.windowMs = max(0, windowMs)", "window clamp"),
+    (S + "Coalescing.swift", "self.maxTracked = max(1, maxTracked)", "self.maxTracked = max(0, maxTracked)", "tracking cap clamp"),
+    (S + "Coalescing.swift", "firstSeenMs: entry.firstRepeatMs ?? entry.openedAtMs", "firstSeenMs: entry.openedAtMs", "summary first-seen time"),
+    (S + "EventLog.swift", "lastSequence = Saturating.add(lastSequence, 1)", "lastSequence = Saturating.add(lastSequence, 2)", "contiguous sequences"),
+    (S + "EventLog.swift", "head = (head + 1) % capacity", "head = (head + 2) % capacity", "ring head advance"),
+    (S + "EventLog.swift", "            if cursor.epoch == epoch {", "            if cursor.epoch != epoch {", "epoch check"),
+    (S + "EventLog.swift", "let missed: UInt64 = oldest > after ? oldest - after - 1 : 0", "let missed: UInt64 = oldest > after ? oldest - after : 0", "missed count"),
+    (S + "EventLog.swift", "let events = ordered.filter { $0.sequence > after }", "let events = ordered.filter { $0.sequence >= after }", "replay starts after the cursor"),
+    (S + "EventLog.swift", "Array(ordered.suffix(max(0, limit)))", "Array(ordered.suffix(limit))", "newest limit clamp"),
+    (S + "EventLog.swift", "self.capacity = max(1, capacity)", "self.capacity = max(0, capacity)", "ring capacity clamp"),
+    (S + "EventLog.swift", "if overflow { return false }", "if overflow { return true }", "audit overflow"),
+    (S + "EventLog.swift", "return total == accepted", "return total >= accepted", "audit equality"),
+    (S + "IncidentFeed.swift", "guard items.count < capacity else {", "guard items.count <= capacity else {", "intake capacity boundary"),
+    (S + "IncidentFeed.swift", "        drainScheduled = false\n", "", "next batch schedules a drain"),
+    (S + "IncidentFeed.swift", "if scheduleDrain, configuration.drain == .automatic {", "if scheduleDrain {", "manual drain mode"),
+    (S + "IncidentFeed.swift", "            droppedSinceDrain = Saturating.add(droppedSinceDrain, 1)\n", "", "intake drops reach the event"),
+    (S + "IncidentFeed.swift", "        droppedSinceDrain = 0\n", "", "intake drops reported once (intake)"),
+    (S + "IncidentFeed.swift", "            pendingIntakeDrops = 0\n", "", "intake drops reported once (feed)"),
+    (S + "IncidentFeed.swift", "pendingIntakeDrops = Saturating.add(pendingIntakeDrops, batch.droppedSinceLastDrain)", "pendingIntakeDrops = batch.droppedSinceLastDrain", "intake drops carried to a later event"),
+    (S + "IncidentFeed.swift", "let (attributes, droppedKeys) = policy.redact(item.report.attributes)", "let (attributes, droppedKeys) = (item.report.attributes, 0)", "redaction applied"),
+    (S + "IncidentFeed.swift", "let site = policy.sanitize(item.report.site)", "let site = item.report.site", "site sanitized"),
+    (S + "IncidentFeed.swift", "let signature = policy.sanitize(item.report.signature)", "let signature = item.report.signature", "signature sanitized"),
+    (S + "IncidentFeed.swift", "        publish(coalescer.sweep(nowMs: clock()))\n", "", "tick closes windows"),
+    (S + "IncidentFeed.swift", "        publish(coalescer.flushAll())\n", "", "flush closes windows"),
+    (S + "IncidentFeed.swift", "                    subscriberDrops = Saturating.add(subscriberDrops, 1)\n", "", "subscriber drops counted"),
+    (S + "IncidentFeed.swift", ".bufferingNewest(max(1, bufferLimit))", ".bufferingNewest(max(0, bufferLimit))", "buffer clamp"),
+    (S + "IncidentFeed.swift", ".bufferingNewest(max(1, bufferLimit))", ".bufferingOldest(max(1, bufferLimit))", "slow subscriber keeps the newest"),
+    (S + "IncidentFeed.swift", "subscribers.removeValue(forKey: id)?.continuation.finish()", "_ = subscribers.removeValue(forKey: id)", "unsubscribe finishes the stream"),
+    (S + "IncidentFeed.swift", "Task { await feed.removeSubscriber(id) }", "_ = feed", "cancelled consumer removed"),
+    (S + "IncidentFeed.swift", "attoseconds / 1_000_000_000_000_000", "attoseconds / 1_000_000_000_000", "clock unit"),
+    (S + "IncidentFeed.swift", "self.intakeCapacity = max(1, intakeCapacity)", "self.intakeCapacity = intakeCapacity", "intake clamp"),
+    (S + "IncidentFeed.swift", "self.logCapacity = max(1, logCapacity)", "self.logCapacity = logCapacity", "log clamp"),
+]
+
+
+def check_patterns() -> bool:
+    ok = True
+    for index, (path, original, _, what) in enumerate(MUTANTS, 1):
+        hits = pathlib.Path(path).read_text().count(original)
+        if hits != 1:
+            print(f"BAD {index} ({what}): pattern occurs {hits} times in {path}")
+            ok = False
+    return ok
+
+
+def run_tests(timeout: int) -> str:
+    """Returns "build-fail", "timeout", "failed" (a test failed) or "passed"."""
+    try:
+        build = subprocess.run(["swift", "build", "--build-tests"], capture_output=True, text=True, timeout=timeout)
+        if build.returncode != 0:
+            return "build-fail"
+        result = subprocess.run(["swift", "test", "--skip-build"], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return "timeout"
+    return "passed" if result.returncode == 0 else "failed"
+
+
+def main() -> int:
+    if not check_patterns():
+        return 1
+    print(f"{len(MUTANTS)} patterns each occur exactly once", flush=True)
+    if run_tests(600) != "passed":
+        print("the unmutated suite does not pass; stopping")
+        return 1
+    killed, survived, timed_out, build_failed = 0, [], [], []
+    start = time.time()
+    for index, (path, original, mutant, what) in enumerate(MUTANTS, 1):
+        file = pathlib.Path(path)
+        source = file.read_text()
+        file.write_text(source.replace(original, mutant, 1))
+        try:
+            outcome = run_tests(300)
+        finally:
+            file.write_text(source)
+        if outcome == "failed":
+            killed += 1
+            print(f"killed   {index:2} {what}", flush=True)
+        elif outcome == "build-fail":
+            build_failed.append(what)
+            print(f"BUILD-FAIL {index:2} {what}", flush=True)
+        elif outcome == "timeout":
+            timed_out.append(what)
+            print(f"TIMEOUT  {index:2} {what}", flush=True)
+        else:
+            survived.append(what)
+            print(f"SURVIVED {index:2} {what}", flush=True)
+    print(f"{killed} of {len(MUTANTS)} killed; {len(survived)} survived; {len(timed_out)} timed out; "
+          f"{len(build_failed)} failed to build; {time.time() - start:.0f} s")
+    return 0 if not survived and not timed_out and not build_failed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
