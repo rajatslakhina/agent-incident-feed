@@ -359,10 +359,13 @@ final class IncidentPipelineTests: XCTestCase {
         let feed = makeFeed(clock: ManualClock())
         for i in 0..<3 { feed.report(IncidentReport(kind: .hang, site: "s", signature: "early\(i)")) }
         await feed.processPending()
-        let result = await readmeTransportLoop(feed, from: nil, bufferLimit: 4, stopAfter: 103) {
-            for i in 0..<100 { feed.report(IncidentReport(kind: .hang, site: "s", signature: "burst\(i)")) }
-            await feed.processPending() // 100 events into a 4-slot buffer nobody is reading yet
+        let outcome = await bounded {
+            await readmeTransportLoop(feed, from: nil, bufferLimit: 4, stopAfter: 103) {
+                for i in 0..<100 { feed.report(IncidentReport(kind: .hang, site: "s", signature: "burst\(i)")) }
+                await feed.processPending() // 100 events into a 4-slot buffer nobody is reading yet
+            }
         }
+        guard let result = outcome else { return XCTFail("the transport loop never forwarded all 103 events") }
         XCTAssertEqual(result.forwarded, Array(1...103), "every sequence forwarded once, in order")
         XCTAssertEqual(result.resubscribes, 1, "the gap was refilled from the log")
     }
@@ -372,10 +375,13 @@ final class IncidentPipelineTests: XCTestCase {
         for i in 0..<3 { feed.report(IncidentReport(kind: .hang, site: "s", signature: "early\(i)")) }
         await feed.processPending()
         let head = EventCursor(epoch: feed.epoch, sequence: 3)
-        let result = await readmeTransportLoop(feed, from: head, bufferLimit: 64, stopAfter: 5) {
-            for i in 0..<5 { feed.report(IncidentReport(kind: .hang, site: "s", signature: "late\(i)")) }
-            await feed.processPending()
+        let outcome = await bounded {
+            await readmeTransportLoop(feed, from: head, bufferLimit: 64, stopAfter: 5) {
+                for i in 0..<5 { feed.report(IncidentReport(kind: .hang, site: "s", signature: "late\(i)")) }
+                await feed.processPending()
+            }
         }
+        guard let result = outcome else { return XCTFail("the transport loop never forwarded 5 events") }
         XCTAssertEqual(result.forwarded, [4, 5, 6, 7, 8])
         XCTAssertEqual(result.resubscribes, 0, "no overflow, no false gap: the first live event is headSequence + 1")
     }

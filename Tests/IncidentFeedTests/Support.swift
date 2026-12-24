@@ -202,3 +202,39 @@ func readmeTransportLoop(_ incidents: IncidentPipeline, from saved: EventCursor?
         if !gap { return (forwarded, resubscribes) }
     }
 }
+
+/// Runs `operation`, giving up after `seconds`: two unstructured tasks race for a once-continuation,
+/// so an operation that never finishes fails the test instead of hanging the run.
+func bounded<T: Sendable>(seconds: Double = 5, _ operation: @escaping @Sendable () async -> T) async -> T? {
+    let box = GenericOnceBox<T?>()
+    return await withCheckedContinuation { (continuation: CheckedContinuation<T?, Never>) in
+        box.set(continuation)
+        Task { box.resume(await operation()) }
+        Task {
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            box.resume(nil)
+        }
+    }
+}
+
+final class GenericOnceBox<T: Sendable>: @unchecked Sendable {
+    // `@unchecked Sendable` is safe: both vars are only touched while `lock` is held.
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T, Never>?
+    private var done = false
+
+    func set(_ continuation: CheckedContinuation<T, Never>) {
+        lock.lock()
+        self.continuation = continuation
+        lock.unlock()
+    }
+
+    func resume(_ value: T) {
+        lock.lock()
+        let pending = done ? nil : continuation
+        done = true
+        continuation = nil
+        lock.unlock()
+        pending?.resume(returning: value)
+    }
+}
