@@ -296,6 +296,11 @@ final class IncidentPipelineTests: XCTestCase {
             }
         }
         XCTAssertGreaterThanOrEqual(drains.count, 1, "at least one automatic drain was scheduled while reporting")
+        let ran = await bounded { () -> Bool in
+            while drains.completed == 0 { await Task.yield() }
+            return true
+        }
+        XCTAssertEqual(ran, true, "a scheduled drain actually ran before flush()")
         await feed.flush()
         let stats = await feed.stats()
         XCTAssertEqual(stats.reportsOffered, UInt64(threads * perThread))

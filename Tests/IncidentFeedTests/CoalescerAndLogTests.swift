@@ -21,6 +21,16 @@ final class WindowCoalescerTests: XCTestCase {
         XCTAssertEqual(coalescer.trackedCount, 0)
     }
 
+    /// Pins the stated limit: a storm longer than one window costs two events per window.
+    func testASustainedStormCostsTwoEventsPerWindow() {
+        var coalescer = WindowCoalescer(windowMs: 2_000)
+        var events: [IncidentEmission] = []
+        for step in 0..<100 { events += coalescer.ingest(occurrence(at: UInt64(step) * 100)) } // 10 s, every 100 ms
+        events += coalescer.flushAll()
+        XCTAssertEqual(events.count, 10, "5 windows: 5 opened + 5 window_closed/flushed")
+        XCTAssertEqual(events.reduce(0) { $0 + $1.occurrences }, 100)
+    }
+
     func testWindowBoundaryIsExactlyWindowMs() {
         var coalescer = WindowCoalescer(windowMs: 100)
         _ = coalescer.ingest(occurrence(at: 0))

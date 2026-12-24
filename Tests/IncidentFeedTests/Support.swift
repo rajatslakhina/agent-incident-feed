@@ -138,6 +138,7 @@ final class DrainRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private var work: [@Sendable () async -> Void] = []
     private var total = 0
+    private var finished = 0
     private let runImmediately: Bool
 
     init(runImmediately: Bool = false) { self.runImmediately = runImmediately }
@@ -147,7 +148,25 @@ final class DrainRecorder: @unchecked Sendable {
         total += 1
         if !runImmediately { work.append(job) }
         lock.unlock()
-        if runImmediately { Task { await job() } }
+        if runImmediately {
+            Task {
+                await job()
+                self.markFinished()
+            }
+        }
+    }
+
+    private func markFinished() {
+        lock.lock()
+        finished += 1
+        lock.unlock()
+    }
+
+    /// Jobs that ran to completion.
+    var completed: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return finished
     }
 
     var count: Int {
@@ -175,6 +194,8 @@ final class DrainRecorder: @unchecked Sendable {
 /// publish a burst while nothing is consuming (a deterministic buffer overflow).
 func readmeTransportLoop(_ incidents: IncidentPipeline, from saved: EventCursor?, bufferLimit: Int, stopAfter: Int, afterFirstSubscribe: () async -> Void = {}) async -> (forwarded: [UInt64], resubscribes: Int) {
     var forwarded: [UInt64] = []
+    var persisted: EventCursor? = nil
+    defer { _ = persisted }
     var resubscribes = -1
     var cursor = saved
     while true {
@@ -185,6 +206,7 @@ func readmeTransportLoop(_ incidents: IncidentPipeline, from saved: EventCursor?
         for event in subscription.replay.events {
             forwarded.append(event.sequence)
             cursor = event.cursor
+            persisted = cursor
         }
         if forwarded.count >= stopAfter {
             await incidents.unsubscribe(subscription.id)
@@ -195,6 +217,7 @@ func readmeTransportLoop(_ incidents: IncidentPipeline, from saved: EventCursor?
             guard event.sequence == expected else { gap = true; break }
             forwarded.append(event.sequence)
             cursor = event.cursor
+            persisted = cursor
             expected &+= 1
             if forwarded.count >= stopAfter { break }
         }

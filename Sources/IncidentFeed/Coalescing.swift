@@ -85,7 +85,11 @@ public protocol IncidentCoalescing: Sendable {
 ///
 /// Memory is bounded: at most `maxTracked` fingerprints are tracked. Making room evicts the least
 /// recently seen one (ties broken by fingerprint) and emits its pending count (`evicted`), so the
-/// bound never loses a count. Each call is O(`maxTracked`), which is why the bound is small.
+/// bound never loses a count. Each call is O(`maxTracked` · log `maxTracked`) in the worst case
+/// (expired windows are sorted), which is why the bound is small.
+///
+/// A storm that lasts longer than one window costs two events per window (`opened` and
+/// `window_closed`), so a long failure still produces a steady trickle of events.
 ///
 /// Time comes from the caller and is expected to be monotonic. If it goes backwards, elapsed time
 /// is treated as zero (no trap, the window simply stays open longer).

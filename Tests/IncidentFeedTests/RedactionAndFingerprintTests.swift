@@ -111,6 +111,24 @@ final class URLShapeTests: XCTestCase {
         XCTAssertEqual(EndpointShape.shape(of: "localhost/users/{n}"), "localhost/users/{n}")
         XCTAssertEqual(EndpointShape.shape(of: "[::1]/v1/items/{n}"), "[::1]/v1/items/{n}")
         XCTAssertEqual(EndpointShape.shape(of: "{unparsable}"), "{unparsable}")
+        // The documented exception: a single-label host is read as a path on a second pass.
+        XCTAssertEqual(EndpointShape.shape(of: "http://intranet/users/1"), "intranet/users/{n}")
+        XCTAssertEqual(EndpointShape.shape(of: "intranet/users/{n}"), "/intranet/users/{n}")
+    }
+
+    /// Foundation repairs a URL with invalid characters by re-encoding `%` as `%25`; the rules match
+    /// the fully decoded segment, so an encoded email cannot slip past `{redacted}`.
+    func testEncodedEmailIsRedactedEvenAfterFoundationReencodes() {
+        XCTAssertEqual(EndpointShape.shape(of: "https://example.com/u/a%40b.co/x y"), "example.com/u/{redacted}/x%20y")
+        XCTAssertEqual(EndpointShape.shape(of: "https://example.com/u/a%40b.co/x|y"), "example.com/u/{redacted}/x%7Cy")
+        XCTAssertEqual(EndpointShape.shape(segment: "a%2540b.co"), "{redacted}")
+        XCTAssertEqual(EndpointShape.shape(segment: "%31%32%33"), "{n}", "an encoded number is a number")
+        XCTAssertEqual(EndpointShape.fullyDecoded("%252540"), "@")
+    }
+
+    func testAPathStartingWithSlashHasNoHost() {
+        XCTAssertEqual(EndpointShape.shape(of: "/v1.2/items/7"), "/v1.2/items/{n}")
+        XCTAssertEqual(EndpointShape.shape(of: "[::1/items/7"), "/[::1/items/{n}", "an unterminated bracket is not an IPv6 host, so it stays a path segment")
     }
 
     func testSchemelessInput() {

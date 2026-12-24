@@ -8,7 +8,8 @@ import Foundation
 /// people wrote to steer Claude". A 5xx body, a server error message or a user's display name is
 /// exactly that kind of text, so the standard policy keeps none of them. What survives is shaped
 /// (ids replaced, see `EndpointShape` for what is kept), stripped of control and bidi-override
-/// characters, and length-capped. That reduces the exposure; it does not remove it.
+/// characters, and length-capped. Values under allowed keys can still carry attacker text; the
+/// README's limits list which.
 public struct RedactionPolicy: Sendable, Equatable {
     public enum Rule: Sendable, Equatable {
         /// Keep the value (after sanitizing and capping).
@@ -67,9 +68,10 @@ public struct RedactionPolicy: Sendable, Equatable {
         return (kept, dropped)
     }
 
-    /// Replaces control, format (including bidi overrides such as U+202E) and line/paragraph
-    /// separator scalars with a space, then keeps at most `maxValueBytes` UTF-8 bytes without
-    /// splitting a scalar. A value that was cut ends with `…`.
+    /// Replaces control, format (including bidi overrides such as U+202E, and the zero-width joiner,
+    /// so emoji sequences come apart) and line/paragraph separator scalars with a space, then keeps
+    /// at most `maxValueBytes` UTF-8 bytes without splitting a Unicode scalar (a combining mark can
+    /// be cut off from its base). A value that was cut ends with `…`.
     public func sanitize(_ text: String) -> String {
         sanitize(text, maxBytes: maxValueBytes)
     }
@@ -118,7 +120,9 @@ public struct RedactionPolicy: Sendable, Equatable {
 /// live there. Only the segment rules below are replaced: a slug or username such as
 /// `rajat.lakhina`, a short token and the host are kept.
 ///
-/// Idempotent: shaping a shape returns it unchanged, so a value can pass through twice.
+/// Idempotent for hosts that contain a dot, are `localhost` or are a bracketed IPv6 literal:
+/// shaping such a shape returns it unchanged. A single-label host (`http://intranet/x`) shapes to
+/// `intranet/x`, which a second pass reads as a path (`/intranet/x`).
 public enum EndpointShape {
     public static func shape(of raw: String) -> String {
         guard raw.contains("://") else { return shape(schemeless: raw) }
@@ -127,7 +131,7 @@ public enum EndpointShape {
             .split(separator: "/", omittingEmptySubsequences: true)
             .map { shape(segment: String($0)) }
         let path = "/" + segments.joined(separator: "/")
-        guard let host = components.host, !host.isEmpty else { return path }
+        guard let host = components.host else { return path }
         return host.lowercased() + path
     }
 
@@ -152,17 +156,30 @@ public enum EndpointShape {
     }
 
     /// `{n}` all digits, `{uuid}` a UUID, `{hex}` 16+ hex digits, `{redacted}` anything with `@`
-    /// or `%40` (an email), `{token}` 12+ characters containing a digit, `{long}` over
-    /// 32 bytes. Otherwise kept (placeholders such as `{n}` are kept, which makes shaping idempotent).
-    public static func shape(segment: String) -> String {
+    /// (an email), `{token}` 12+ characters containing a digit, `{long}` over 32 bytes. The rules
+    /// are matched on the percent-decoded segment (decoded until it stops changing, so `%40` and a
+    /// re-encoded `%2540` are both `@`). Otherwise the segment is kept as it was.
+    public static func shape(segment raw: String) -> String {
+        let segment = fullyDecoded(raw)
         let scalars = segment.unicodeScalars
         if !scalars.isEmpty, scalars.allSatisfy({ ("0"..."9").contains($0) }) { return "{n}" }
         if UUID(uuidString: segment) != nil { return "{uuid}" }
-        if segment.contains("@") || segment.contains("%40") { return "{redacted}" }
+        if segment.contains("@") { return "{redacted}" }
         if scalars.count >= 16, scalars.allSatisfy({ $0.properties.isASCIIHexDigit }) { return "{hex}" }
         if scalars.count >= 12, scalars.contains(where: { ("0"..."9").contains($0) }) { return "{token}" }
         if segment.utf8.count > 32 { return "{long}" }
-        return segment
+        return raw
+    }
+
+    /// Percent-decodes until the value stops changing (at most 4 times; Foundation re-encodes `%`
+    /// as `%25` when it repairs a URL with invalid characters).
+    static func fullyDecoded(_ value: String) -> String {
+        var current = value
+        for _ in 0..<4 {
+            guard let decoded = current.removingPercentEncoding, decoded != current else { break }
+            current = decoded
+        }
+        return current
     }
 }
 #endif

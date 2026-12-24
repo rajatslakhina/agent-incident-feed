@@ -41,6 +41,7 @@ public struct IncidentReport: Sendable, Equatable {
     /// enters the signature or the `path` attribute, so `/users/1` and `/users/2` are one incident
     /// and the raw URL (query, tokens) never enters the report. Headers and body are never read.
     /// Pass the URL you requested; after a redirect, `response.url` is chosen by the server.
+    /// `status` is expected to be 500–599: the report is labelled `network.5xx` whatever it is.
     public static func serverError(site: String, method: String, url: String, status: Int) -> IncidentReport {
         let shape = EndpointShape.shape(of: url)
         let verb = method.uppercased()
