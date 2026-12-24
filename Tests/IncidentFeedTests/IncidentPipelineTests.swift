@@ -277,8 +277,9 @@ final class IncidentPipelineTests: XCTestCase {
     /// Real concurrent writers: eight threads report at once while the actor drains on its own.
     func testConcurrentReportersLoseNothingUncounted() async {
         let clock = ManualClock()
-        // `.automatic`: the actor drains while the threads are still reporting.
-        let feed = makeFeed(clock: clock, intake: 64, window: 60_000, drain: .automatic)
+        // Automatic drains, recorded: the pipeline drains while the threads are still reporting.
+        let drains = DrainRecorder(runImmediately: true)
+        let feed = IncidentPipeline(configuration: FeedConfiguration(intakeCapacity: 64, logCapacity: 256), coalescer: WindowCoalescer(windowMs: 60_000), clock: clock.closure, epoch: UUID(), scheduleDrain: { work in drains.record(work) })
         let threads = 8, perThread = 500
         await withTaskGroup(of: Void.self) { group in
             for t in 0..<threads {
@@ -294,6 +295,7 @@ final class IncidentPipelineTests: XCTestCase {
                 }
             }
         }
+        XCTAssertGreaterThanOrEqual(drains.count, 1, "at least one automatic drain was scheduled while reporting")
         await feed.flush()
         let stats = await feed.stats()
         XCTAssertEqual(stats.reportsOffered, UInt64(threads * perThread))
@@ -330,6 +332,52 @@ final class IncidentPipelineTests: XCTestCase {
         let subscription = await feed.subscribe(after: nil)
         let all = subscription.replay.events.isEmpty ? await collect(subscription.events, count: 1) : subscription.replay.events
         XCTAssertEqual(all.map(\.signature), ["x"])
+    }
+
+    func testMillisecondsFromADuration() {
+        XCTAssertEqual(FeedClock.milliseconds(.seconds(3)), 3_000)
+        XCTAssertEqual(FeedClock.milliseconds(.milliseconds(1_500)), 1_500)
+        XCTAssertEqual(FeedClock.milliseconds(.microseconds(999)), 0)
+        XCTAssertEqual(FeedClock.milliseconds(.milliseconds(-500)), 0, "negative is 0, no trap")
+        XCTAssertEqual(FeedClock.milliseconds(.seconds(-3)), 0)
+        XCTAssertEqual(FeedClock.milliseconds(.seconds(Int64.max)), .max, "saturates instead of trapping")
+    }
+
+    func testReportsScheduleOneDrainPerBatchThroughThePipeline() async {
+        let recorder = DrainRecorder()
+        let feed = IncidentPipeline(configuration: FeedConfiguration(), coalescer: WindowCoalescer(), clock: ManualClock().closure, epoch: UUID(), scheduleDrain: { work in recorder.record(work) })
+        for i in 0..<100 { feed.report(IncidentReport(kind: .hang, site: "s", signature: "x\(i)")) }
+        XCTAssertEqual(recorder.count, 1, "100 reports in one batch schedule one drain")
+        await recorder.runAll()
+        let stats = await feed.stats()
+        XCTAssertEqual(stats.reportsProcessed, 100, "the scheduled work is the drain")
+        feed.report(IncidentReport(kind: .hang, site: "s", signature: "next"))
+        XCTAssertEqual(recorder.count, 2, "the next batch schedules again")
+    }
+
+    func testTheReadmeTransportLoopForwardsEverySequenceThroughABufferOverflow() async {
+        let feed = makeFeed(clock: ManualClock())
+        for i in 0..<3 { feed.report(IncidentReport(kind: .hang, site: "s", signature: "early\(i)")) }
+        await feed.processPending()
+        let result = await readmeTransportLoop(feed, from: nil, bufferLimit: 4, stopAfter: 103) {
+            for i in 0..<100 { feed.report(IncidentReport(kind: .hang, site: "s", signature: "burst\(i)")) }
+            await feed.processPending() // 100 events into a 4-slot buffer nobody is reading yet
+        }
+        XCTAssertEqual(result.forwarded, Array(1...103), "every sequence forwarded once, in order")
+        XCTAssertEqual(result.resubscribes, 1, "the gap was refilled from the log")
+    }
+
+    func testTheReadmeTransportLoopChecksTheFirstLiveEventFromAHeadCursor() async {
+        let feed = makeFeed(clock: ManualClock())
+        for i in 0..<3 { feed.report(IncidentReport(kind: .hang, site: "s", signature: "early\(i)")) }
+        await feed.processPending()
+        let head = EventCursor(epoch: feed.epoch, sequence: 3)
+        let result = await readmeTransportLoop(feed, from: head, bufferLimit: 64, stopAfter: 5) {
+            for i in 0..<5 { feed.report(IncidentReport(kind: .hang, site: "s", signature: "late\(i)")) }
+            await feed.processPending()
+        }
+        XCTAssertEqual(result.forwarded, [4, 5, 6, 7, 8])
+        XCTAssertEqual(result.resubscribes, 0, "no overflow, no false gap: the first live event is headSequence + 1")
     }
 
     func testLiveClockCountsMilliseconds() {

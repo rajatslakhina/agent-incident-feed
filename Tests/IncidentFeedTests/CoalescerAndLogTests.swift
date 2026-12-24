@@ -192,24 +192,25 @@ final class EventRingTests: XCTestCase {
 
     func testReplayAtTheHeadIsEmpty() {
         let replay = ring(capacity: 3, appending: 5).replay(after: EventCursor(epoch: epoch, sequence: 5), epoch: epoch)
-        XCTAssertEqual(replay, FeedReplay(events: [], missed: 0, epochChanged: false))
+        XCTAssertEqual(replay, FeedReplay(events: [], missed: 0, epochChanged: false, headSequence: 5))
     }
 
     func testForgedCursorAtMaxDoesNotTrap() {
         let replay = ring(capacity: 3, appending: 5).replay(after: EventCursor(epoch: epoch, sequence: .max), epoch: epoch)
-        XCTAssertEqual(replay, FeedReplay(events: [], missed: 0, epochChanged: false))
+        XCTAssertEqual(replay, FeedReplay(events: [], missed: 0, epochChanged: false, headSequence: 5))
     }
 
     func testCursorFromAnotherEpochReplaysEverythingAndSaysSo() {
         let replay = ring(capacity: 3, appending: 5).replay(after: EventCursor(epoch: UUID(), sequence: 4), epoch: epoch)
         XCTAssertTrue(replay.epochChanged)
+        XCTAssertEqual(replay.headSequence, 5)
         XCTAssertEqual(replay.events.map(\.sequence), [3, 4, 5])
         XCTAssertEqual(replay.missed, 2)
     }
 
     func testEmptyLog() {
         let replay = ring(capacity: 3, appending: 0).replay(after: nil, epoch: epoch)
-        XCTAssertEqual(replay, FeedReplay(events: [], missed: 0, epochChanged: false))
+        XCTAssertEqual(replay, FeedReplay(events: [], missed: 0, epochChanged: false, headSequence: 0))
     }
 
     func testCapacityIsClampedToOne() {

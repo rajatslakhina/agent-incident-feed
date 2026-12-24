@@ -89,11 +89,16 @@ public struct FeedReplay: Sendable, Equatable {
     /// retained in this epoch, `missed` counts this epoch's evictions, and whatever the old epoch
     /// held after the cursor is gone and cannot be counted.
     public let epochChanged: Bool
+    /// The newest sequence number assigned when the subscription was registered (0 if none yet).
+    /// The first live event is always `headSequence + 1`, so a transport can check the very first
+    /// live event for a gap even when `events` is empty or the cursor came from another launch.
+    public let headSequence: UInt64
 
-    public init(events: [AgentEvent], missed: UInt64, epochChanged: Bool) {
+    public init(events: [AgentEvent], missed: UInt64, epochChanged: Bool, headSequence: UInt64) {
         self.events = events
         self.missed = missed
         self.epochChanged = epochChanged
+        self.headSequence = headSequence
     }
 }
 
@@ -154,7 +159,7 @@ struct EventRing: Sendable {
         // Sequences strictly between `after` and `oldest` were evicted. Written without `after + 1`
         // so a forged cursor at UInt64.max cannot trap.
         let missed: UInt64 = oldest > after ? oldest - after - 1 : 0
-        return FeedReplay(events: events, missed: missed, epochChanged: epochChanged)
+        return FeedReplay(events: events, missed: missed, epochChanged: epochChanged, headSequence: lastSequence)
     }
 
     func newest(_ limit: Int) -> [AgentEvent] {

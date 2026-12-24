@@ -102,11 +102,15 @@ final class URLShapeTests: XCTestCase {
 
     func testShapingIsIdempotent() {
         for raw in ["https://API.example.com:8443/users/1042/feed?token=x", "/v1/items/42", "https://example.com",
-                    "https://x.io/r/Ab3dE9fGh2JkLmN0pQrS/E621E1F8-C36C-495A-93FC-0C247A3E6E5F", "api.example.com/users/{n}"] {
+                    "https://x.io/r/Ab3dE9fGh2JkLmN0pQrS/E621E1F8-C36C-495A-93FC-0C247A3E6E5F", "api.example.com/users/{n}",
+                    "http://localhost:8080/users/1", "http://[::1]:8080/v1/items/3", "{unparsable}", "http://exa mple.com/x"] {
             let once = EndpointShape.shape(of: raw)
             XCTAssertEqual(EndpointShape.shape(of: once), once, raw)
         }
         XCTAssertEqual(EndpointShape.shape(of: "api.example.com/users/{n}"), "api.example.com/users/{n}")
+        XCTAssertEqual(EndpointShape.shape(of: "localhost/users/{n}"), "localhost/users/{n}")
+        XCTAssertEqual(EndpointShape.shape(of: "[::1]/v1/items/{n}"), "[::1]/v1/items/{n}")
+        XCTAssertEqual(EndpointShape.shape(of: "{unparsable}"), "{unparsable}")
     }
 
     func testSchemelessInput() {
@@ -174,8 +178,8 @@ final class RedactionTests: XCTestCase {
     func testSanitizeReplacesControlFormatAndSeparatorScalars() {
         let policy = RedactionPolicy(rules: [:])
         // newline, tab, NUL, right-to-left override, zero-width space, line separator
-        let input = "a\nb\tc\u{0}d\u{202E}e\u{200B}f\u{2028}g"
-        XCTAssertEqual(policy.sanitize(input), "a b c d e f g")
+        let input = "a\nb\tc\u{0}d\u{202E}e\u{200B}f\u{2028}g\u{2029}h"
+        XCTAssertEqual(policy.sanitize(input), "a b c d e f g h")
     }
 
     func testSanitizeCutsOnScalarBoundaries() {

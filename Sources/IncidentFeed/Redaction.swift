@@ -133,15 +133,20 @@ public enum EndpointShape {
 
     /// A host-less path (`/v1/items/42`), or `host/path` without a scheme (which is what `shape`
     /// itself returns). The first segment is the host when the value does not start with `/` and
-    /// that segment contains a dot. Query and fragment are cut; user info or a port fails closed.
+    /// that segment contains a dot, is `localhost`, or is a bracketed IPv6 literal. Query and
+    /// fragment are cut; user info or a port fails closed; `{unparsable}` is returned unchanged.
     static func shape(schemeless raw: String) -> String {
+        guard raw != "{unparsable}" else { return raw }
         let trimmed = String(raw.prefix { $0 != "?" && $0 != "#" })
         var segments = trimmed.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
         var host = ""
-        if !trimmed.hasPrefix("/"), let first = segments.first, first.contains(".") {
-            guard !first.contains("@"), !first.contains(":") else { return "{unparsable}" }
-            host = first.lowercased()
-            segments.removeFirst()
+        if !trimmed.hasPrefix("/"), let first = segments.first {
+            let bracketed = first.hasPrefix("[") && first.hasSuffix("]")
+            if first.contains(".") || first.lowercased() == "localhost" || bracketed {
+                guard !first.contains("@"), bracketed || !first.contains(":") else { return "{unparsable}" }
+                host = first.lowercased()
+                segments.removeFirst()
+            }
         }
         return host + "/" + segments.map { shape(segment: $0) }.joined(separator: "/")
     }

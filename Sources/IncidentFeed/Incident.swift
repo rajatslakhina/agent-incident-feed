@@ -6,7 +6,8 @@
 import Foundation
 
 /// What went wrong. The raw values are the event names an agent subscribes to.
-/// Adding a case is a breaking change (decoders and exhaustive switches), so it needs a major version.
+/// Adding a case to this or any other public enum is a breaking change (decoders and exhaustive
+/// switches), so it needs a major version.
 public enum IncidentKind: String, Sendable, Codable, CaseIterable {
     case hang = "hang.detected"
     case mainActorBlocked = "mainActor.blocked"

@@ -12,8 +12,6 @@ Not mutated, because no input can tell the mutant apart from the original (equiv
   - `now >= start ? now - start : 0` -> `now > start ...` in WindowCoalescer.elapsed (both give 0
     when now == start).
   - `case .terminated: subscribers[id] = nil` (the termination handler removes the same entry).
-  - the seconds-to-milliseconds factor in FeedClock.live (a test would have to sleep for
-    over a second per run; the attoseconds factor is mutated instead).
 
 Run it in a clean clone of the commit, never in a working tree someone is building from:
     git clone --quiet . /tmp/mut && cd /tmp/mut && python3 scripts/mutation-test.py
@@ -43,8 +41,18 @@ MUTANTS = [
     (S + "Redaction.swift", "if scalars.count >= 12, scalars.contains", "if scalars.count > 12, scalars.contains", "token length boundary"),
     (S + "Redaction.swift", "if scalars.count >= 12, scalars.contains(where: { (\"0\"...\"9\").contains($0) }) {", "if scalars.count >= 12 {", "token needs a digit"),
     (S + "Redaction.swift", "        guard raw.contains(\"://\") else { return shape(schemeless: raw) }\n", "", "schemeless input (idempotence)"),
-    (S + "Redaction.swift", "if !trimmed.hasPrefix(\"/\"), let first = segments.first, first.contains(\".\") {", "if !trimmed.hasPrefix(\"/\"), let first = segments.first {", "schemeless host needs a dot"),
-    (S + "Redaction.swift", "            guard !first.contains(\"@\"), !first.contains(\":\") else { return \"{unparsable}\" }\n", "", "schemeless user info or port fails closed"),
+    (S + "Redaction.swift", "if first.contains(\".\") || first.lowercased() == \"localhost\" || bracketed {", "if true {", "schemeless host detection"),
+    (S + "Redaction.swift", "|| first.lowercased() == \"localhost\" ||", "|| false ||", "localhost is a host"),
+    (S + "Redaction.swift", "let bracketed = first.hasPrefix(\"[\") && first.hasSuffix(\"]\")", "let bracketed = false", "bracketed IPv6 is a host"),
+    (S + "Redaction.swift", "guard !first.contains(\"@\"), bracketed || !first.contains(\":\") else { return \"{unparsable}\" }", "guard !first.contains(\"@\") else { return \"{unparsable}\" }", "schemeless port fails closed"),
+    (S + "Redaction.swift", "guard !first.contains(\"@\"), bracketed || !first.contains(\":\") else { return \"{unparsable}\" }", "guard bracketed || !first.contains(\":\") else { return \"{unparsable}\" }", "schemeless user info fails closed"),
+    (S + "Redaction.swift", "        guard raw != \"{unparsable}\" else { return raw }\n", "", "unparsable is kept unchanged"),
+    (S + "Redaction.swift", ".lineSeparator, .paragraphSeparator,", ".paragraphSeparator,", "line separator replaced"),
+    (S + "Redaction.swift", ".lineSeparator, .paragraphSeparator,", ".lineSeparator,", "paragraph separator replaced"),
+    (S + "EventLog.swift", "headSequence: lastSequence)", "headSequence: 0)", "replay head sequence"),
+    (S + "IncidentPipeline.swift", "if Self.schedulesDrain(firstOfBatch: firstOfBatch, mode: configuration.drain) {", "if configuration.drain == .automatic {", "report() uses the one-drain rule"),
+    (S + "IncidentPipeline.swift", "multipliedReportingOverflow(by: 1_000)", "multipliedReportingOverflow(by: 100)", "seconds to milliseconds"),
+    (S + "IncidentPipeline.swift", "guard seconds >= 0, attoseconds >= 0 else { return 0 }", "guard seconds >= 0 else { return 0 }", "negative fraction is 0"),
     (S + "Redaction.swift", "            host = first.lowercased()", "            host = first", "schemeless host lowercased"),
     (S + "Redaction.swift", "raw.prefix { $0 != \"?\" && $0 != \"#\" }", "raw.prefix { $0 != \"#\" }", "schemeless query cut"),
     (S + "Incident.swift", "attributes: [\"method\": verb, \"path\": shape,", "attributes: [\"method\": verb, \"path\": url,", "helper stores the shape"),
@@ -58,7 +66,7 @@ MUTANTS = [
     (S + "EventLog.swift", "if buffer.count < capacity {", "if buffer.count <= capacity {", "ring fill boundary"),
     (S + "EventLog.swift", "guard buffer.count == capacity else { return buffer }", "guard buffer.count != capacity else { return buffer }", "ring order when full"),
     (S + "EventLog.swift", "let missed: UInt64 = oldest > after ?", "let missed: UInt64 = oldest >= after ?", "missed guard boundary"),
-    (S + "IncidentPipeline.swift", "guard seconds >= 0 else { return 0 }", "guard seconds > 0 else { return 0 }", "clock seconds boundary"),
+    (S + "IncidentPipeline.swift", "guard seconds >= 0, attoseconds >= 0 else { return 0 }", "guard seconds > 0, attoseconds >= 0 else { return 0 }", "clock seconds boundary"),
     (S + "IncidentPipeline.swift", "        guard !drainScheduled else { return (true, false) }\n", "", "one drain per batch"),
     (S + "Redaction.swift", "return cut ? String(out) + \"…\" : String(out)", "return String(out)", "cut marker"),
     (S + "Redaction.swift", "case 0..<0x80: return 1", "case 0...0x80: return 1", "1-byte width boundary"),

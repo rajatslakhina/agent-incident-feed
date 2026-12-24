@@ -1,8 +1,8 @@
 # IncidentFeed
 
-**Your iOS app tells a coding agent when something breaks: one event per regression instead of hundreds, evidence cut down to an allowlist of shaped fields, and the whole feed compiled out of Release builds.**
+**Gives your iOS app's Debug build an incident feed that a coding agent can subscribe to through an MCP server you provide: one event per regression instead of hundreds, evidence cut down to an allowlist of sanitized, length-capped fields, and the whole feed compiled out of Release builds.**
 
-IncidentFeed is a Debug-only incident pipeline for an iOS app. App code reports hangs, main-thread blocks, 5xx storms, decode failures, memory warnings and soft assertions from any thread. The pipeline redacts the evidence, gives each incident a stable fingerprint, coalesces repeats, numbers the events and keeps a short log, so an agent that disconnects can resume and learn exactly what it missed. Every source file is wrapped in `#if DEBUG`; `scripts/check-release-strip.sh` checks with `nm` and `strings` that a Release build contains none of it, and CI is set up to run it on every push.
+IncidentFeed is a Debug-only incident pipeline for an iOS app. App code reports hangs, main-thread blocks, 5xx storms, decode failures, memory warnings and soft assertions from any thread. The pipeline redacts the evidence, gives each incident a stable fingerprint, coalesces repeats, numbers the events and keeps a short log, so an agent that disconnects can resume and learn exactly what it missed. Every source file is wrapped in `#if DEBUG`; `scripts/check-release-strip.sh` checks with `nm` and `strings` that a Release build contains none of it, and CI is set up to run it on every push to main and every pull request.
 
 Demo app: [agent-incident-feed-demo-app](https://github.com/rajatslakhina/agent-incident-feed-demo-app), a SwiftUI console that runs these scenarios on the iOS Simulator and consumes this package as a version-pinned remote dependency.
 
@@ -12,7 +12,7 @@ Demo app: [agent-incident-feed-demo-app](https://github.com/rajatslakhina/agent-
 
 ## Why this matters
 
-Claude Code can subscribe to events from MCP servers: a public beta that may change, opt-in on Pro, Max and Ultra plans, in Claude Code v2.1.345 or later started with `CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1`, for "an HTTP or stdio server on protocol revision 2026-07-28". An app that pushes its own incidents means the agent no longer has to poll the simulator to find out something broke. Claude Code's own documentation decides how such a feed has to be built:
+Claude Code can subscribe to events from MCP servers: a public beta that may change, opt-in on Pro, Max and Ultra plans, in Claude Code v2.1.345 or later started in a local terminal with `CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1`, for "an HTTP or stdio server on protocol revision 2026-07-28", plus the session, model and permission-mode requirements the docs list (an interactive session with Code Mode off, a model that supports auto mode, and not every permission mode). An app that pushes its own incidents means the agent no longer has to poll the simulator to find out something broke. Claude Code's own documentation decides how such a feed has to be built:
 
 - *"Subscribe only to events from servers you trust. An event can contain text that other people wrote to steer Claude, known as prompt injection, among other risks. Claude can act on an event with your current permissions while you’re away."* A 5xx body, a server error message or a user's display name is exactly that kind of text, so the pipeline keeps an allowlist of evidence and drops everything else.
 - *"Claude stops responding to events after 20 responses without a message from you."* A storm of 400 identical 503s must not spend that budget in one second, so repeats of the same incident are coalesced into one count. (Different incidents are not merged; see the limits.)
@@ -59,33 +59,39 @@ incidents.report(.serverError(site: "FeedLoader.fetch", method: "GET", url: requ
 // In the transport that forwards events to the agent (your MCP server):
 func run(from saved: EventCursor?) async throws {
     var cursor = saved
-    let subscription = await incidents.subscribe(after: cursor)
-    if subscription.replay.missed > 0 || subscription.replay.epochChanged {
-        try tellAgent(missed: subscription.replay.missed, newLaunch: subscription.replay.epochChanged)
-    }
-    for event in subscription.replay.events {
-        try forward(event.jsonData())
-        cursor = event.cursor                       // replayed events move the cursor too
-    }
-    for await event in subscription.events {
-        if let last = cursor, last.epoch == event.epoch, event.sequence != last.sequence + 1 {
-            await incidents.unsubscribe(subscription.id)
-            return try await run(from: cursor)       // a gap: refill it from the log
+    while true {
+        let subscription = await incidents.subscribe(after: cursor)
+        let replay = subscription.replay
+        if replay.missed > 0 || replay.epochChanged {
+            try tellAgent(missed: replay.missed, newLaunch: replay.epochChanged)
         }
-        try forward(event.jsonData())
-        cursor = event.cursor
+        // The first live event must be this one, even when the replay is empty.
+        var expected = (replay.events.last?.sequence ?? replay.headSequence) &+ 1
+        for event in replay.events {
+            try forward(event.jsonData())
+            cursor = event.cursor                    // replayed events move the cursor too
+        }
+        var gap = false
+        for await event in subscription.events {
+            guard event.sequence == expected else { gap = true; break }   // the buffer overflowed
+            try forward(event.jsonData())
+            cursor = event.cursor
+            expected &+= 1
+        }
+        await incidents.unsubscribe(subscription.id)
+        if !gap { return }                           // the stream ended; otherwise refill from the log
     }
 }
 #endif
 ```
 
-`forward` and `tellAgent` are yours. The module still exists in Release but is empty, so a bare `import IncidentFeed` compiles there while every use of its types does not. Wrap the import and every use in `#if DEBUG`; the compile error on an unwrapped use is intended, because it is the earliest point at which a leak can be caught.
+`forward` and `tellAgent` are yours. The tests run this loop (with `forward` recording sequences) against a burst of 100 events into a 4-slot buffer and require every sequence to arrive, in order, exactly once. The module still exists in Release but is empty, so a bare `import IncidentFeed` compiles there while every use of its types does not. Wrap the import and every use in `#if DEBUG`; the compile error on an unwrapped use is intended, because it is the earliest point at which a leak can be caught.
 
 Call `tick()` on a timer (the demo uses 250 ms) so a window closes even when no new report arrives. A host that wants to drive the pipeline from its own loop sets `FeedConfiguration(drain: .manual)` and calls `processPending()` itself.
 
 ## The release gate
 
-`scripts/check-release-strip.sh` builds the package in Debug and Release and scans every object file of the target. Release must contain 0 symbols with `IncidentFeed` in the name and 0 copies of the event name `network.5xx`; Debug must contain at least one of each, which proves the scan is looking at the right files. `scripts/check-release-strip-selftest.sh` adds one source file without the `#if DEBUG` wrapper to a copy of the package and requires the gate to fail with its own "reached a Release build" verdict (a build error would not count). CI is configured to run both on every push.
+`scripts/check-release-strip.sh` builds the package in Debug and Release and scans every object file of the target. Release must contain 0 symbols with `IncidentFeed` in the name and 0 copies of the event name `network.5xx`; Debug must contain at least one of each, which proves the scan is looking at the right files. `scripts/check-release-strip-selftest.sh` adds one source file without the `#if DEBUG` wrapper to a copy of the package and requires the gate to fail with its own "reached a Release build" verdict (a build error would not count); it does this twice, and the second file holds only a symbol and no event-name string, so the `nm` check is shown to work on its own. CI is configured to run both on every push to main and every pull request.
 
 The demo repository runs the same kind of check on the finished app: it builds `Demo.app` in the Debug and Release configurations for the iOS Simulator and scans every file in each bundle. It does not archive a device build.
 
@@ -96,7 +102,7 @@ Why compile it out rather than switch it off at run time: a runtime flag still s
 | Decision | Rejected alternative | Why |
 |---|---|---|
 | Leading-edge window: first report sent at once, count sent when the window closes | Trailing debounce (send once things go quiet) | A debounce delays the first signal for as long as the storm lasts, which is exactly when the agent should start looking. |
-| | Token bucket / rate limit | A rate limiter drops reports without telling anyone. The window keeps every report counted. |
+| | Shared token bucket / rate limit | A shared bucket lets a storm of one incident delay or suppress the first report of a different incident. A per-fingerprint leading-edge window sends every new incident at once and still counts every repeat. (A bucket can be plugged in through `IncidentCoalescing` if you want both.) |
 | Refuse new reports when the intake is full, count them, and say so in the next event | Block the reporter until there is room | The reporter may be a hang watchdog or a network callback; blocking it would make the debugging tool cause the hang it is meant to report. |
 | | Drop the oldest queued report | The start of a storm is the most useful part, and coalescing makes later identical reports redundant anyway. |
 | `NSLock` intake in front of an actor | Actor only | A watchdog thread cannot `await` synchronously. |
@@ -112,7 +118,7 @@ Why compile it out rather than switch it off at run time: a runtime flag still s
 
 - **No MCP server or transport ships.** IncidentFeed produces `AgentEvent`s and their JSON; forwarding them to Claude Code is your MCP server's job, built with an MCP SDK for Swift. The documentation page above says which servers can offer events but does not describe the event message format, so this package does not guess it. Delivery from an app on the Simulator to Claude Code on the same Mac has not been demonstrated here, and the library has not yet been run in a production app.
 - **No detectors ship.** There is no hang watchdog, MetricKit subscriber or URLSession hook. The app reports what it observes; the demo measures its own 300 ms main-thread block.
-- **Redaction reduces prompt-injection risk; it does not remove it.** `EndpointShape` keeps the host and any path segment its rules do not match: a slug, a username such as `rajat.lakhina`, a token shorter than 12 characters, or words placed in the path. Keys kept verbatim (`assertion`, `screen`, `decoder.codingPath`, `thread`, and a signature you build) pass any short text through. Sanitizing removes control and bidi characters and caps length; it does not judge meaning. Percent-encoded characters in a path stay encoded.
+- **Redaction reduces prompt-injection risk; it does not remove it.** `EndpointShape` keeps the host and any path segment its rules do not match: a slug, a username such as `rajat.lakhina`, a token shorter than 12 characters, or words placed in the path. Every standard key except `path` is kept verbatim (`method`, `status`, `durationMs`, `thread`, `decoder.type`, `decoder.codingPath`, `memory.footprintMB`, `assertion`, `screen`), and so are `site` and the signature: each can carry up to 160 bytes of any text. Sanitizing removes control and bidi characters and caps length; it does not judge meaning. Percent-encoded characters in a path stay encoded.
 - **What the agent receives leaves the machine.** Events a transport forwards become part of the agent's context, so they are sent to the model provider and kept in the session's transcript under your plan's retention.
 - **Coalescing only merges identical fingerprints.** There is no global rate limit: 50 different incidents send 50 `opened` events. When more distinct fingerprints than `maxTracked` (default 128) churn inside one window, a report can cost two events (`evicted` and `opened`; a test pins this). A signature built from raw ids defeats coalescing entirely; build it from shapes, as `IncidentReport.serverError` does.
 - **Counts can be lower bounds.** When the intake is full, reports are refused (and counted); `intakeDropsSincePreviousEvent` says so. The audit only balances after `flush()`, and only for a complete record since launch.
@@ -120,7 +126,7 @@ Why compile it out rather than switch it off at run time: a runtime flag still s
 - **A relaunch loses the old epoch's tail.** `epochChanged` tells the agent; nothing from the previous process can be recovered.
 - **Time must be monotonic.** If the clock you inject goes backwards, elapsed time counts as zero and the window stays open longer (no trap). The clock is called while the intake lock is held, so it must be fast and must never call `report(_:)`. Each report costs O(`maxTracked`) work, which is why that bound is small.
 - **Fingerprints are 64-bit.** Two different incidents could collide and be counted as one; unlikely at debugging scale, not impossible.
-- **Adding an `IncidentKind` is a breaking change** (decoders and exhaustive switches), so it needs a major version.
+- **Adding a case to any public enum is a breaking change** (`IncidentKind` and `EmissionReason` also break decoding of `AgentEvent`; `RedactionPolicy.Rule` and `FeedDrainMode` break exhaustive switches), so it needs a major version.
 - **The gate covers the configurations it builds.** It checks the package's Release configuration and the demo's Release app built for the Simulator. A build made with the Debug configuration and handed to testers contains the feed. Custom configurations (a "Staging" build, say) have not been tested; run the gate on each one you ship.
 - **Tests run in Debug.** `swift test` (the default, Debug) runs them; `swift test -c release` cannot compile them, because the module is empty.
 
@@ -133,7 +139,7 @@ A lead should decide these before anyone writes the MCP binding: which machines 
 - `swift build -Xswiftc -warnings-as-errors` and `swift build -c release -Xswiftc -warnings-as-errors` from a clean `.build`, then `swift test`.
 - `scripts/check-release-strip.sh` and `scripts/check-release-strip-selftest.sh`.
 - `scripts/mutation-test.py`: flips boundary comparisons, clamps and counting steps (the full list is in the script), one at a time, and requires a test to fail. Run it in a clean clone of the commit. It prints the commit it ran on, reports a mutant that does not compile as BUILD-FAIL rather than as a kill, and lists the mutants it does not try because no input can tell them apart.
-- CI ([Actions](https://github.com/rajatslakhina/agent-incident-feed/actions)) is configured to run on every push: Debug and Release builds with warnings as errors, the tests and both gate scripts with the `macos-26` image's default Xcode; an iOS Simulator build; and the same builds, tests and both gate scripts with Xcode 16.4 (`macos-15`, selected explicitly and checked), the oldest toolchain this README claims.
+- CI ([Actions](https://github.com/rajatslakhina/agent-incident-feed/actions)) is configured to run on every push to main and every pull request: Debug and Release builds with warnings as errors, the tests and both gate scripts with the `macos-26` image's default Xcode; an iOS Simulator build; and the same builds, tests and both gate scripts with Xcode 16.4 (`macos-15`, selected explicitly and checked), the oldest toolchain this README claims.
 
 The test count, the mutation result, the commit each was run on, the CI result and the Simulator run for each release are in that release's [notes](https://github.com/rajatslakhina/agent-incident-feed/releases).
 

@@ -6,13 +6,15 @@ public enum FeedClock {
     /// A clock backed by `ContinuousClock`, which keeps counting while the device sleeps.
     public static func live() -> @Sendable () -> UInt64 {
         let origin = ContinuousClock.now
-        return {
-            let elapsed = ContinuousClock.now - origin
-            let (seconds, attoseconds) = elapsed.components
-            guard seconds >= 0 else { return 0 }
-            let (ms, overflow) = UInt64(seconds).multipliedReportingOverflow(by: 1_000)
-            return overflow ? .max : Saturating.add(ms, UInt64(clamping: attoseconds / 1_000_000_000_000_000))
-        }
+        return { milliseconds(ContinuousClock.now - origin) }
+    }
+
+    /// Whole milliseconds in a duration; 0 for a negative one, `UInt64.max` if it does not fit.
+    public static func milliseconds(_ duration: Duration) -> UInt64 {
+        let (seconds, attoseconds) = duration.components
+        guard seconds >= 0, attoseconds >= 0 else { return 0 }
+        let (ms, overflow) = UInt64(seconds).multipliedReportingOverflow(by: 1_000)
+        return overflow ? .max : Saturating.add(ms, UInt64(attoseconds / 1_000_000_000_000_000))
     }
 }
 
@@ -86,8 +88,9 @@ final class Intake: @unchecked Sendable {
     private var dropped: UInt64 = 0
     private var droppedByKind: [IncidentKind: UInt64] = [:]
 
+    /// `capacity` comes from `FeedConfiguration`, which already clamps it to at least 1.
     init(capacity: Int, clock: @escaping @Sendable () -> UInt64) {
-        self.capacity = max(1, capacity)
+        self.capacity = capacity
         self.clock = clock
     }
 
@@ -153,6 +156,8 @@ public actor IncidentPipeline {
     public nonisolated let configuration: FeedConfiguration
     private nonisolated let intake: Intake
     private nonisolated let clock: @Sendable () -> UInt64
+    /// Runs a scheduled drain. Production uses `Task`; tests inject a recorder.
+    private nonisolated let scheduleDrain: @Sendable (@escaping @Sendable () async -> Void) -> Void
 
     private var coalescer: any IncidentCoalescing
     private var ring: EventRing
@@ -175,6 +180,17 @@ public actor IncidentPipeline {
         clock: @escaping @Sendable () -> UInt64 = FeedClock.live(),
         epoch: UUID = UUID()
     ) {
+        self.init(configuration: configuration, coalescer: coalescer, clock: clock, epoch: epoch, scheduleDrain: { work in Task { await work() } })
+    }
+
+    init(
+        configuration: FeedConfiguration,
+        coalescer: any IncidentCoalescing,
+        clock: @escaping @Sendable () -> UInt64,
+        epoch: UUID,
+        scheduleDrain: @escaping @Sendable (@escaping @Sendable () async -> Void) -> Void
+    ) {
+        self.scheduleDrain = scheduleDrain
         self.configuration = configuration
         self.coalescer = coalescer
         self.clock = clock
@@ -189,7 +205,7 @@ public actor IncidentPipeline {
     public nonisolated func report(_ report: IncidentReport) -> Bool {
         let (accepted, firstOfBatch) = intake.offer(report)
         if Self.schedulesDrain(firstOfBatch: firstOfBatch, mode: configuration.drain) {
-            Task { await self.processPending() }
+            scheduleDrain { await self.processPending() }
         }
         return accepted
     }

@@ -131,3 +131,74 @@ struct DoubleCountingCoalescer: IncidentCoalescing {
         return IncidentEmission(fingerprint: e.fingerprint, kind: e.kind, site: e.site, signature: e.signature, attributes: e.attributes, occurrences: e.occurrences * 2, firstSeenMs: e.firstSeenMs, lastSeenMs: e.lastSeenMs, reason: e.reason)
     }
 }
+
+/// Records scheduled drains instead of starting tasks, so a test can count them.
+final class DrainRecorder: @unchecked Sendable {
+    // `@unchecked Sendable` is safe: `work` is only touched while `lock` is held.
+    private let lock = NSLock()
+    private var work: [@Sendable () async -> Void] = []
+    private var total = 0
+    private let runImmediately: Bool
+
+    init(runImmediately: Bool = false) { self.runImmediately = runImmediately }
+
+    func record(_ job: @escaping @Sendable () async -> Void) {
+        lock.lock()
+        total += 1
+        if !runImmediately { work.append(job) }
+        lock.unlock()
+        if runImmediately { Task { await job() } }
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return total
+    }
+
+    func runAll() async {
+        for job in takeAll() { await job() }
+    }
+
+    private func takeAll() -> [@Sendable () async -> Void] {
+        lock.lock()
+        defer { lock.unlock() }
+        let jobs = work
+        work.removeAll()
+        return jobs
+    }
+}
+
+/// The README's transport loop, verbatim except that `forward` records the sequence, the loop
+/// stops after `stopAfter` forwarded events (a real transport runs until it is cancelled), and
+/// `afterFirstSubscribe` runs once between the first subscribe and the first read, so a test can
+/// publish a burst while nothing is consuming (a deterministic buffer overflow).
+func readmeTransportLoop(_ incidents: IncidentPipeline, from saved: EventCursor?, bufferLimit: Int, stopAfter: Int, afterFirstSubscribe: () async -> Void = {}) async -> (forwarded: [UInt64], resubscribes: Int) {
+    var forwarded: [UInt64] = []
+    var resubscribes = -1
+    var cursor = saved
+    while true {
+        resubscribes += 1
+        let subscription = await incidents.subscribe(after: cursor, bufferLimit: bufferLimit)
+        if resubscribes == 0 { await afterFirstSubscribe() }
+        var expected = (subscription.replay.events.last?.sequence ?? subscription.replay.headSequence) &+ 1
+        for event in subscription.replay.events {
+            forwarded.append(event.sequence)
+            cursor = event.cursor
+        }
+        if forwarded.count >= stopAfter {
+            await incidents.unsubscribe(subscription.id)
+            return (forwarded, resubscribes)
+        }
+        var gap = false
+        for await event in subscription.events {
+            guard event.sequence == expected else { gap = true; break }
+            forwarded.append(event.sequence)
+            cursor = event.cursor
+            expected &+= 1
+            if forwarded.count >= stopAfter { break }
+        }
+        await incidents.unsubscribe(subscription.id)
+        if !gap { return (forwarded, resubscribes) }
+    }
+}
