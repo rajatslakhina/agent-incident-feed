@@ -104,15 +104,19 @@ def check_patterns() -> bool:
     return ok
 
 
-def run_tests(timeout: int) -> str:
+def run_tests(timeout: int, show_failures: bool = False) -> str:
     """Returns "build-fail", "timeout", "failed" (a test failed) or "passed"."""
     try:
         build = subprocess.run(["swift", "build", "--build-tests"], capture_output=True, text=True, timeout=timeout)
         if build.returncode != 0:
+            if show_failures:
+                print(build.stdout[-3000:] + build.stderr[-3000:])
             return "build-fail"
         result = subprocess.run(["swift", "test", "--skip-build"], capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return "timeout"
+    if result.returncode != 0 and show_failures:
+        print("\n".join(line for line in (result.stdout + result.stderr).splitlines() if "error:" in line or "failed" in line))
     return "passed" if result.returncode == 0 else "failed"
 
 
@@ -120,7 +124,7 @@ def main() -> int:
     if not check_patterns():
         return 1
     print(f"{len(MUTANTS)} patterns each occur exactly once", flush=True)
-    if run_tests(600) != "passed":
+    if run_tests(600, show_failures=True) != "passed":
         print("the unmutated suite does not pass; stopping")
         return 1
     killed, survived, timed_out, build_failed = 0, [], [], []
