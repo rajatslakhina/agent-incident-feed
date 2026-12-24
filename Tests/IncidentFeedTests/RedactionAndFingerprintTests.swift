@@ -42,6 +42,15 @@ final class FingerprintTests: XCTestCase {
         XCTAssertEqual(IncidentFingerprint(rawValue: .max).hex, "ffffffffffffffff")
     }
 
+    func testServerErrorStoresTheShapeNotTheRawURL() {
+        let report = IncidentReport.serverError(site: "s", method: "GET", url: "https://api.example.com/users/7?token=secretquery", status: 500)
+        XCTAssertEqual(report.attributes["path"], "api.example.com/users/{n}")
+        XCTAssertFalse(report.attributes.values.contains { $0.contains("secretquery") })
+        // Even a policy that keeps `path` verbatim cannot leak the query.
+        let keepAll = RedactionPolicy(rules: ["path": .keep])
+        XCTAssertEqual(keepAll.redact(report.attributes).attributes["path"], "api.example.com/users/{n}")
+    }
+
     func testServerErrorReportsFromDifferentIdsShareOneFingerprint() {
         let one = IncidentReport.serverError(site: "s", method: "get", url: "https://API.example.com:8443/users/1/orders?token=secret", status: 503)
         let two = IncidentReport.serverError(site: "s", method: "GET", url: "https://api.example.com/users/2/orders", status: 503)
@@ -54,32 +63,60 @@ final class FingerprintTests: XCTestCase {
 
 final class URLShapeTests: XCTestCase {
     func testSegmentRules() {
-        XCTAssertEqual(URLShape.shape(segment: "12345"), "{n}")
-        XCTAssertEqual(URLShape.shape(segment: "100"), "{n}")
-        XCTAssertEqual(URLShape.shape(segment: ""), "", "an empty segment is not a number")
-        XCTAssertEqual(URLShape.shape(segment: "E621E1F8-C36C-495A-93FC-0C247A3E6E5F"), "{uuid}")
-        XCTAssertEqual(URLShape.shape(segment: "deadbeefdeadbeef"), "{hex}")
-        XCTAssertEqual(URLShape.shape(segment: "deadbeefdeadbee"), "deadbeefdeadbee", "15 hex digits is below the {hex} threshold")
-        XCTAssertEqual(URLShape.shape(segment: "a@b.com"), "{redacted}")
-        XCTAssertEqual(URLShape.shape(segment: "a%40b.com"), "{redacted}")
-        XCTAssertEqual(URLShape.shape(segment: String(repeating: "x", count: 33)), "{long}")
-        XCTAssertEqual(URLShape.shape(segment: String(repeating: "x", count: 32)), String(repeating: "x", count: 32), "exactly 32 bytes is kept")
-        XCTAssertEqual(URLShape.shape(segment: "orders"), "orders")
-        XCTAssertEqual(URLShape.shape(segment: "v2"), "v2")
+        XCTAssertEqual(EndpointShape.shape(segment: "12345"), "{n}")
+        XCTAssertEqual(EndpointShape.shape(segment: "100"), "{n}")
+        XCTAssertEqual(EndpointShape.shape(segment: ""), "", "an empty segment is not a number")
+        XCTAssertEqual(EndpointShape.shape(segment: "E621E1F8-C36C-495A-93FC-0C247A3E6E5F"), "{uuid}")
+        XCTAssertEqual(EndpointShape.shape(segment: "deadbeefdeadbeef"), "{hex}")
+        XCTAssertEqual(EndpointShape.shape(segment: "deadbeefdeadbee"), "deadbeefdeadbee", "15 hex digits is below the {hex} threshold")
+        XCTAssertEqual(EndpointShape.shape(segment: "a@b.com"), "{redacted}")
+        XCTAssertEqual(EndpointShape.shape(segment: "a%40b.com"), "{redacted}")
+        XCTAssertEqual(EndpointShape.shape(segment: String(repeating: "x", count: 33)), "{long}")
+        XCTAssertEqual(EndpointShape.shape(segment: String(repeating: "x", count: 32)), String(repeating: "x", count: 32), "exactly 32 bytes is kept")
+        XCTAssertEqual(EndpointShape.shape(segment: "orders"), "orders")
+        XCTAssertEqual(EndpointShape.shape(segment: "v2"), "v2")
     }
 
     func testDropsSchemeUserInfoPortQueryAndFragment() {
-        XCTAssertEqual(URLShape.shape(of: "https://user:pw@Example.COM:9000/a/7?q=1#frag"), "example.com/a/{n}")
+        XCTAssertEqual(EndpointShape.shape(of: "https://user:pw@Example.COM:9000/a/7?q=1#frag"), "example.com/a/{n}")
     }
 
     func testPathOnlyAndEmptyPath() {
-        XCTAssertEqual(URLShape.shape(of: "/v1/items/42"), "/v1/items/{n}")
-        XCTAssertEqual(URLShape.shape(of: "https://example.com"), "example.com/")
-        XCTAssertEqual(URLShape.shape(of: ""), "/")
+        XCTAssertEqual(EndpointShape.shape(of: "/v1/items/42"), "/v1/items/{n}")
+        XCTAssertEqual(EndpointShape.shape(of: "https://example.com"), "example.com/")
+        XCTAssertEqual(EndpointShape.shape(of: ""), "/")
+    }
+
+    func testTokenRule() {
+        XCTAssertEqual(EndpointShape.shape(segment: "Ab3dE9fGh2JkLmN0pQrS"), "{token}")
+        XCTAssertEqual(EndpointShape.shape(segment: "abc123def456"), "{token}", "12 characters mixing letters and digits")
+        XCTAssertEqual(EndpointShape.shape(segment: "abc123def45"), "abc123def45", "11 characters is below the threshold")
+        XCTAssertEqual(EndpointShape.shape(segment: "abcdefghijkl"), "abcdefghijkl", "letters only is kept")
+    }
+
+    /// Pins the stated limit: slugs and usernames are not ids, so they are kept.
+    func testUsernamesAndSlugsAreKept() {
+        XCTAssertEqual(EndpointShape.shape(of: "https://api.example.com/users/rajat.lakhina/feed"), "api.example.com/users/rajat.lakhina/feed")
+    }
+
+    func testShapingIsIdempotent() {
+        for raw in ["https://API.example.com:8443/users/1042/feed?token=x", "/v1/items/42", "https://example.com",
+                    "https://x.io/r/Ab3dE9fGh2JkLmN0pQrS/E621E1F8-C36C-495A-93FC-0C247A3E6E5F", "api.example.com/users/{n}"] {
+            let once = EndpointShape.shape(of: raw)
+            XCTAssertEqual(EndpointShape.shape(of: once), once, raw)
+        }
+        XCTAssertEqual(EndpointShape.shape(of: "api.example.com/users/{n}"), "api.example.com/users/{n}")
+    }
+
+    func testSchemelessInput() {
+        XCTAssertEqual(EndpointShape.shape(of: "Example.com/a/7?q=secret#f"), "example.com/a/{n}")
+        XCTAssertEqual(EndpointShape.shape(of: "items/7"), "/items/{n}", "a first segment without a dot is not a host")
+        XCTAssertEqual(EndpointShape.shape(of: "user@example.com/a"), "{unparsable}")
+        XCTAssertEqual(EndpointShape.shape(of: "example.com:8080/a"), "{unparsable}")
     }
 
     func testUnparsableFailsClosed() {
-        XCTAssertEqual(URLShape.shape(of: "http://exa mple.com/ünï code"), "{unparsable}")
+        XCTAssertEqual(EndpointShape.shape(of: "http://exa mple.com/ünï code"), "{unparsable}")
     }
 }
 
@@ -116,6 +153,23 @@ final class RedactionTests: XCTestCase {
         XCTAssertEqual(dropped, 1)
     }
 
+    func testRedactSanitizesAndCapsKeptValues() {
+        let policy = RedactionPolicy(rules: ["screen": .keep], maxValueBytes: 5)
+        XCTAssertEqual(policy.redact(["screen": "a\u{202E}b\ncdef"]).attributes, ["screen": "a b c…"])
+    }
+
+    func testSanitizeReplacesPrivateUseAndUnassignedScalars() {
+        let policy = RedactionPolicy(rules: [:])
+        XCTAssertEqual(policy.sanitize("a\u{E000}b"), "a b", "private use")
+        XCTAssertEqual(policy.sanitize("a\u{0378}b"), "a b", "unassigned")
+    }
+
+    func testUncappedSanitizeReplacesButDoesNotCut() {
+        let policy = RedactionPolicy(rules: [:], maxValueBytes: 3)
+        XCTAssertEqual(policy.sanitizedUncapped("ab\ncdef"), "ab cdef")
+        XCTAssertEqual(policy.sanitize("ab\ncdef"), "ab …")
+    }
+
     func testSanitizeReplacesControlFormatAndSeparatorScalars() {
         let policy = RedactionPolicy(rules: [:])
         // newline, tab, NUL, right-to-left override, zero-width space, line separator
@@ -148,10 +202,13 @@ final class RedactionTests: XCTestCase {
         XCTAssertEqual(RedactionPolicy.utf8Width("\u{10000}"), 4)
     }
 
-    func testStandardPolicyKeepsNoHeadersBodiesOrMessages() {
-        for key in ["Authorization", "Cookie", "body", "message", "responseBody", "email", "userName"] {
-            XCTAssertNil(RedactionPolicy.standard.rules[key], key)
-        }
-        XCTAssertEqual(RedactionPolicy.standard.rules["path"], .urlShape)
+    /// Pins the README's "ten keys" and each key's rule exactly; adding any key fails this test.
+    func testStandardPolicyIsExactlyTheTenDocumentedKeys() {
+        XCTAssertEqual(RedactionPolicy.standard.rules, [
+            "method": .keep, "path": .urlShape, "status": .keep, "durationMs": .keep, "thread": .keep,
+            "decoder.type": .keep, "decoder.codingPath": .keep, "memory.footprintMB": .keep,
+            "assertion": .keep, "screen": .keep,
+        ])
+        XCTAssertEqual(RedactionPolicy.standard.rules.count, 10)
     }
 }

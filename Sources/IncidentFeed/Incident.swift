@@ -1,10 +1,12 @@
 // Every file in this module is wrapped in `#if DEBUG`. A Release build of the package compiles
-// to an empty module, so no IncidentFeed type, string or symbol can ship in an App Store binary.
-// `scripts/check-release-strip.sh` proves it on every CI run (see the README, "The release gate").
+// to an empty module, so no IncidentFeed type, string or symbol is in it. `scripts/check-release-strip.sh`
+// checks that (see the README, "The release gate"). A build made with the Debug configuration
+// does contain the feed.
 #if DEBUG
 import Foundation
 
 /// What went wrong. The raw values are the event names an agent subscribes to.
+/// Adding a case is a breaking change (decoders and exhaustive switches), so it needs a major version.
 public enum IncidentKind: String, Sendable, Codable, CaseIterable {
     case hang = "hang.detected"
     case mainActorBlocked = "mainActor.blocked"
@@ -35,16 +37,17 @@ public struct IncidentReport: Sendable, Equatable {
     }
 
     /// A 5xx response. The URL is reduced to its shape (host and path, ids replaced) before it
-    /// enters the signature, so `/users/1` and `/users/2` are one incident. Headers, query and
-    /// body are never read.
+    /// enters the signature or the `path` attribute, so `/users/1` and `/users/2` are one incident
+    /// and the raw URL (query, tokens) never enters the report. Headers and body are never read.
+    /// Pass the URL you requested; after a redirect, `response.url` is chosen by the server.
     public static func serverError(site: String, method: String, url: String, status: Int) -> IncidentReport {
-        let shape = URLShape.shape(of: url)
+        let shape = EndpointShape.shape(of: url)
         let verb = method.uppercased()
         return IncidentReport(
             kind: .serverError,
             site: site,
             signature: "\(verb) \(shape) \(status)",
-            attributes: ["method": verb, "path": url, "status": String(status)]
+            attributes: ["method": verb, "path": shape, "status": String(status)]
         )
     }
 }

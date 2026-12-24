@@ -31,8 +31,8 @@ final class ManualClock: @unchecked Sendable {
     var closure: @Sendable () -> UInt64 { { [self] in self.now } }
 }
 
-func occurrence(_ signature: String = "GET api.example.com/users/{n} 503", kind: IncidentKind = .serverError, at ms: UInt64) -> Occurrence {
-    Occurrence(
+func occurrence(_ signature: String = "GET api.example.com/users/{n} 503", kind: IncidentKind = .serverError, at ms: UInt64) -> IncidentOccurrence {
+    IncidentOccurrence(
         fingerprint: IncidentFingerprint.of(kind: kind, site: "Loader.fetch", signature: signature),
         kind: kind, site: "Loader.fetch", signature: signature, attributes: [:], atMs: ms
     )
@@ -108,13 +108,13 @@ struct LossyCoalescer: IncidentCoalescing {
     private var seen: Set<IncidentFingerprint> = []
     var trackedCount: Int { seen.count }
 
-    mutating func ingest(_ occurrence: Occurrence) -> [Emission] {
+    mutating func ingest(_ occurrence: IncidentOccurrence) -> [IncidentEmission] {
         guard seen.insert(occurrence.fingerprint).inserted else { return [] }
-        return [Emission(fingerprint: occurrence.fingerprint, kind: occurrence.kind, site: occurrence.site, signature: occurrence.signature, attributes: occurrence.attributes, occurrences: 1, firstSeenMs: occurrence.atMs, lastSeenMs: occurrence.atMs, reason: .opened)]
+        return [IncidentEmission(fingerprint: occurrence.fingerprint, kind: occurrence.kind, site: occurrence.site, signature: occurrence.signature, attributes: occurrence.attributes, occurrences: 1, firstSeenMs: occurrence.atMs, lastSeenMs: occurrence.atMs, reason: .opened)]
     }
 
-    mutating func sweep(nowMs: UInt64) -> [Emission] { [] }
-    mutating func flushAll() -> [Emission] { [] }
+    mutating func sweep(nowMs: UInt64) -> [IncidentEmission] { [] }
+    mutating func flushAll() -> [IncidentEmission] { [] }
 }
 
 /// A deliberately broken coalescer that counts every repeat twice.
@@ -122,12 +122,12 @@ struct DoubleCountingCoalescer: IncidentCoalescing {
     var inner = WindowCoalescer(windowMs: 1_000)
     var trackedCount: Int { inner.trackedCount }
 
-    mutating func ingest(_ occurrence: Occurrence) -> [Emission] { inner.ingest(occurrence).map(Self.double) }
-    mutating func sweep(nowMs: UInt64) -> [Emission] { inner.sweep(nowMs: nowMs).map(Self.double) }
-    mutating func flushAll() -> [Emission] { inner.flushAll().map(Self.double) }
+    mutating func ingest(_ occurrence: IncidentOccurrence) -> [IncidentEmission] { inner.ingest(occurrence).map(Self.double) }
+    mutating func sweep(nowMs: UInt64) -> [IncidentEmission] { inner.sweep(nowMs: nowMs).map(Self.double) }
+    mutating func flushAll() -> [IncidentEmission] { inner.flushAll().map(Self.double) }
 
-    static func double(_ e: Emission) -> Emission {
+    static func double(_ e: IncidentEmission) -> IncidentEmission {
         guard e.reason != .opened else { return e }
-        return Emission(fingerprint: e.fingerprint, kind: e.kind, site: e.site, signature: e.signature, attributes: e.attributes, occurrences: e.occurrences * 2, firstSeenMs: e.firstSeenMs, lastSeenMs: e.lastSeenMs, reason: e.reason)
+        return IncidentEmission(fingerprint: e.fingerprint, kind: e.kind, site: e.site, signature: e.signature, attributes: e.attributes, occurrences: e.occurrences * 2, firstSeenMs: e.firstSeenMs, lastSeenMs: e.lastSeenMs, reason: e.reason)
     }
 }

@@ -2,7 +2,7 @@
 import Foundation
 
 /// One redacted, fingerprinted incident, ready for coalescing.
-public struct Occurrence: Sendable, Equatable {
+public struct IncidentOccurrence: Sendable, Equatable {
     public let fingerprint: IncidentFingerprint
     public let kind: IncidentKind
     public let site: String
@@ -36,7 +36,7 @@ public enum EmissionReason: String, Sendable, Codable, Equatable {
 }
 
 /// What the coalescer decided to send.
-public struct Emission: Sendable, Equatable {
+public struct IncidentEmission: Sendable, Equatable {
     public let fingerprint: IncidentFingerprint
     public let kind: IncidentKind
     public let site: String
@@ -67,11 +67,11 @@ public struct Emission: Sendable, Equatable {
 /// exponential back-off); `OccurrenceAudit` checks any implementation keeps the counts honest.
 public protocol IncidentCoalescing: Sendable {
     /// Called once per accepted report, in intake order.
-    mutating func ingest(_ occurrence: Occurrence) -> [Emission]
+    mutating func ingest(_ occurrence: IncidentOccurrence) -> [IncidentEmission]
     /// Closes every window that has expired at `nowMs`.
-    mutating func sweep(nowMs: UInt64) -> [Emission]
+    mutating func sweep(nowMs: UInt64) -> [IncidentEmission]
     /// Closes every open window now.
-    mutating func flushAll() -> [Emission]
+    mutating func flushAll() -> [IncidentEmission]
     /// How many fingerprints are being tracked (bounded by the implementation).
     var trackedCount: Int { get }
 }
@@ -94,7 +94,7 @@ public struct WindowCoalescer: IncidentCoalescing {
     public let maxTracked: Int
 
     struct Entry: Sendable {
-        var latest: Occurrence
+        var latest: IncidentOccurrence
         let openedAtMs: UInt64
         var lastSeenMs: UInt64
         var repeats: UInt64
@@ -111,7 +111,7 @@ public struct WindowCoalescer: IncidentCoalescing {
 
     public var trackedCount: Int { entries.count }
 
-    public mutating func ingest(_ occurrence: Occurrence) -> [Emission] {
+    public mutating func ingest(_ occurrence: IncidentOccurrence) -> [IncidentEmission] {
         var out = sweep(nowMs: occurrence.atMs)
         if var entry = entries[occurrence.fingerprint] {
             entry.repeats = Saturating.add(entry.repeats, 1)
@@ -127,7 +127,7 @@ public struct WindowCoalescer: IncidentCoalescing {
             out.append(summary)
         }
         entries[occurrence.fingerprint] = Entry(latest: occurrence, openedAtMs: occurrence.atMs, lastSeenMs: occurrence.atMs, repeats: 0, firstRepeatMs: nil)
-        out.append(Emission(
+        out.append(IncidentEmission(
             fingerprint: occurrence.fingerprint, kind: occurrence.kind, site: occurrence.site,
             signature: occurrence.signature, attributes: occurrence.attributes, occurrences: 1,
             firstSeenMs: occurrence.atMs, lastSeenMs: occurrence.atMs, reason: .opened
@@ -135,11 +135,11 @@ public struct WindowCoalescer: IncidentCoalescing {
         return out
     }
 
-    public mutating func sweep(nowMs: UInt64) -> [Emission] {
+    public mutating func sweep(nowMs: UInt64) -> [IncidentEmission] {
         let expired = entries
             .filter { Self.elapsed(since: $0.value.openedAtMs, now: nowMs) >= windowMs }
             .sorted { ($0.value.openedAtMs, $0.key) < ($1.value.openedAtMs, $1.key) }
-        var out: [Emission] = []
+        var out: [IncidentEmission] = []
         for (key, entry) in expired {
             entries[key] = nil
             if let summary = Self.summary(of: entry, reason: .windowClosed) { out.append(summary) }
@@ -147,17 +147,17 @@ public struct WindowCoalescer: IncidentCoalescing {
         return out
     }
 
-    public mutating func flushAll() -> [Emission] {
+    public mutating func flushAll() -> [IncidentEmission] {
         let all = entries.sorted { ($0.value.openedAtMs, $0.key) < ($1.value.openedAtMs, $1.key) }
         entries.removeAll()
         return all.compactMap { Self.summary(of: $0.value, reason: .flushed) }
     }
 
     /// No emission when there were no repeats: the `opened` emission already counted the first one.
-    static func summary(of entry: Entry, reason: EmissionReason) -> Emission? {
+    static func summary(of entry: Entry, reason: EmissionReason) -> IncidentEmission? {
         guard entry.repeats > 0 else { return nil }
         let latest = entry.latest
-        return Emission(
+        return IncidentEmission(
             fingerprint: latest.fingerprint, kind: latest.kind, site: latest.site,
             signature: latest.signature, attributes: latest.attributes, occurrences: entry.repeats,
             firstSeenMs: entry.firstRepeatMs ?? entry.openedAtMs, lastSeenMs: entry.lastSeenMs, reason: reason

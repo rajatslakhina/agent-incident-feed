@@ -5,7 +5,7 @@ import XCTest
 final class WindowCoalescerTests: XCTestCase {
     func testStormInOneWindowCostsTwoEmissions() {
         var coalescer = WindowCoalescer(windowMs: 1_000)
-        var out: [Emission] = []
+        var out: [IncidentEmission] = []
         for i in 0..<400 { out += coalescer.ingest(occurrence(at: 10 + UInt64(i))) }
         XCTAssertEqual(out.count, 1)
         guard out.count == 1 else { return }
@@ -101,6 +101,17 @@ final class WindowCoalescerTests: XCTestCase {
         XCTAssertEqual(coalescer.trackedCount, 0)
     }
 
+    /// Pins the stated limit: when distinct fingerprints churn past `maxTracked`, a report can cost
+    /// an `evicted` and an `opened` event.
+    func testChurnPastTheTrackingCapCostsUpToTwoEventsPerReport() {
+        var coalescer = WindowCoalescer(windowMs: 10_000, maxTracked: 1)
+        var reasons: [EmissionReason] = []
+        for (signature, at) in [("A", UInt64(0)), ("A", 1), ("B", 2), ("B", 3), ("A", 4)] {
+            reasons += coalescer.ingest(occurrence(signature, at: at)).map(\.reason)
+        }
+        XCTAssertEqual(reasons, [.opened, .evicted, .opened, .evicted, .opened])
+    }
+
     func testClamps() {
         let coalescer = WindowCoalescer(windowMs: 0, maxTracked: 0)
         XCTAssertEqual(coalescer.windowMs, 1)
@@ -181,12 +192,12 @@ final class EventRingTests: XCTestCase {
 
     func testReplayAtTheHeadIsEmpty() {
         let replay = ring(capacity: 3, appending: 5).replay(after: EventCursor(epoch: epoch, sequence: 5), epoch: epoch)
-        XCTAssertEqual(replay, Replay(events: [], missed: 0, epochChanged: false))
+        XCTAssertEqual(replay, FeedReplay(events: [], missed: 0, epochChanged: false))
     }
 
     func testForgedCursorAtMaxDoesNotTrap() {
         let replay = ring(capacity: 3, appending: 5).replay(after: EventCursor(epoch: epoch, sequence: .max), epoch: epoch)
-        XCTAssertEqual(replay, Replay(events: [], missed: 0, epochChanged: false))
+        XCTAssertEqual(replay, FeedReplay(events: [], missed: 0, epochChanged: false))
     }
 
     func testCursorFromAnotherEpochReplaysEverythingAndSaysSo() {
@@ -198,7 +209,7 @@ final class EventRingTests: XCTestCase {
 
     func testEmptyLog() {
         let replay = ring(capacity: 3, appending: 0).replay(after: nil, epoch: epoch)
-        XCTAssertEqual(replay, Replay(events: [], missed: 0, epochChanged: false))
+        XCTAssertEqual(replay, FeedReplay(events: [], missed: 0, epochChanged: false))
     }
 
     func testCapacityIsClampedToOne() {
@@ -230,6 +241,13 @@ final class AgentEventJSONTests: XCTestCase {
         XCTAssertEqual(event.kind, .mainActorBlocked)
         XCTAssertEqual(event.reason, .opened)
         XCTAssertEqual(event.cursor, EventCursor(epoch: event.epoch, sequence: 1))
+    }
+
+    func testOtherSchemaVersionsAreRefused() {
+        let json = #"{"schemaVersion":99,"epoch":"E621E1F8-C36C-495A-93FC-0C247A3E6E5F","sequence":1,"kind":"hang.detected","fingerprint":"ff","site":"s","signature":"x","attributes":{},"occurrences":1,"firstSeenMs":5,"lastSeenMs":5,"reason":"opened","intakeDropsSincePreviousEvent":0}"#
+        XCTAssertThrowsError(try AgentEvent.decode(Data(json.utf8))) { error in
+            XCTAssertEqual(error as? AgentEventDecodingError, .unsupportedSchemaVersion(99))
+        }
     }
 
     func testUnknownKindIsRejected() {

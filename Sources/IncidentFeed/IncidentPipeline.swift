@@ -2,7 +2,7 @@
 import Foundation
 
 /// Milliseconds on a monotonic clock, starting near zero.
-public enum MonotonicClock {
+public enum FeedClock {
     /// A clock backed by `ContinuousClock`, which keeps counting while the device sleeps.
     public static func live() -> @Sendable () -> UInt64 {
         let origin = ContinuousClock.now
@@ -11,13 +11,13 @@ public enum MonotonicClock {
             let (seconds, attoseconds) = elapsed.components
             guard seconds >= 0 else { return 0 }
             let (ms, overflow) = UInt64(seconds).multipliedReportingOverflow(by: 1_000)
-            return overflow ? .max : Saturating.add(ms, UInt64(max(0, attoseconds / 1_000_000_000_000_000)))
+            return overflow ? .max : Saturating.add(ms, UInt64(clamping: attoseconds / 1_000_000_000_000_000))
         }
     }
 }
 
 /// Who drains the intake queue.
-public enum DrainMode: Sendable, Equatable {
+public enum FeedDrainMode: Sendable, Equatable {
     /// The first report of a batch schedules one `processPending()` on the actor.
     case automatic
     /// Nothing is scheduled; the host calls `processPending()` or `tick()` from its own loop
@@ -31,10 +31,10 @@ public struct FeedConfiguration: Sendable, Equatable {
     /// Events kept for replay after a reconnect.
     public let logCapacity: Int
     public let redaction: RedactionPolicy
-    public let drain: DrainMode
+    public let drain: FeedDrainMode
 
     /// Both capacities are clamped to at least 1.
-    public init(intakeCapacity: Int = 512, logCapacity: Int = 256, redaction: RedactionPolicy = .standard, drain: DrainMode = .automatic) {
+    public init(intakeCapacity: Int = 512, logCapacity: Int = 256, redaction: RedactionPolicy = .standard, drain: FeedDrainMode = .automatic) {
         self.intakeCapacity = max(1, intakeCapacity)
         self.logCapacity = max(1, logCapacity)
         self.redaction = redaction
@@ -130,12 +130,13 @@ final class Intake: @unchecked Sendable {
 /// A live event stream for one subscriber, plus what it missed while away.
 public struct FeedSubscription: Sendable {
     public let id: UUID
-    /// Delivered before anything in `events`; together they have no gap and no duplicate.
-    public let replay: Replay
+    /// Delivered before anything in `events`; together they have no gap and no duplicate, unless
+    /// this subscriber's buffer overflowed (a jump in `sequence` shows where).
+    public let replay: FeedReplay
     public let events: AsyncStream<AgentEvent>
 
     /// Public so a transport can be tested against a hand-made subscription.
-    public init(id: UUID, replay: Replay, events: AsyncStream<AgentEvent>) {
+    public init(id: UUID, replay: FeedReplay, events: AsyncStream<AgentEvent>) {
         self.id = id
         self.replay = replay
         self.events = events
@@ -166,10 +167,12 @@ public actor IncidentPipeline {
         let continuation: AsyncStream<AgentEvent>.Continuation
     }
 
+    /// - Parameter clock: monotonic milliseconds. It is called while the intake lock is held, so it
+    ///   must be fast and must never call `report(_:)` (that would deadlock).
     public init(
         configuration: FeedConfiguration = FeedConfiguration(),
         coalescer: any IncidentCoalescing = WindowCoalescer(),
-        clock: @escaping @Sendable () -> UInt64 = MonotonicClock.live(),
+        clock: @escaping @Sendable () -> UInt64 = FeedClock.live(),
         epoch: UUID = UUID()
     ) {
         self.configuration = configuration
@@ -184,11 +187,16 @@ public actor IncidentPipeline {
     /// Returns false if the intake queue was full and the report was dropped (and counted).
     @discardableResult
     public nonisolated func report(_ report: IncidentReport) -> Bool {
-        let (accepted, scheduleDrain) = intake.offer(report)
-        if scheduleDrain, configuration.drain == .automatic {
+        let (accepted, firstOfBatch) = intake.offer(report)
+        if Self.schedulesDrain(firstOfBatch: firstOfBatch, mode: configuration.drain) {
             Task { await self.processPending() }
         }
         return accepted
+    }
+
+    /// One drain per batch, and none in `.manual` mode.
+    static func schedulesDrain(firstOfBatch: Bool, mode: FeedDrainMode) -> Bool {
+        firstOfBatch && mode == .automatic
     }
 
     /// Drains the intake queue now. `report` schedules this on its own; tests and callers that
@@ -200,10 +208,17 @@ public actor IncidentPipeline {
         for item in batch.items {
             let (attributes, droppedKeys) = policy.redact(item.report.attributes)
             attributeKeysDropped = Saturating.add(attributeKeysDropped, UInt64(droppedKeys))
+            // The fingerprint uses the sanitized text without the length cap, so two long
+            // signatures that differ only past the cap stay two incidents; the event shows the capped copy.
+            let identity = IncidentFingerprint.of(
+                kind: item.report.kind,
+                site: policy.sanitizedUncapped(item.report.site),
+                signature: policy.sanitizedUncapped(item.report.signature)
+            )
             let site = policy.sanitize(item.report.site)
             let signature = policy.sanitize(item.report.signature)
-            let occurrence = Occurrence(
-                fingerprint: IncidentFingerprint.of(kind: item.report.kind, site: site, signature: signature),
+            let occurrence = IncidentOccurrence(
+                fingerprint: identity,
                 kind: item.report.kind, site: site, signature: signature,
                 attributes: attributes, atMs: item.atMs
             )
@@ -276,7 +291,7 @@ public actor IncidentPipeline {
         subscribers[id] = nil
     }
 
-    private func publish(_ emissions: [Emission]) {
+    private func publish(_ emissions: [IncidentEmission]) {
         for emission in emissions {
             let drops = pendingIntakeDrops
             pendingIntakeDrops = 0

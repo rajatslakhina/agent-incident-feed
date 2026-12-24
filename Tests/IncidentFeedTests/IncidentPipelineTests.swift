@@ -4,7 +4,7 @@ import XCTest
 
 final class IncidentPipelineTests: XCTestCase {
     /// `.manual` drain, so each test decides exactly when the queue is processed.
-    func makeFeed(clock: ManualClock, intake: Int = 512, log: Int = 256, window: UInt64 = 1_000, coalescer: (any IncidentCoalescing)? = nil, drain: DrainMode = .manual) -> IncidentPipeline {
+    func makeFeed(clock: ManualClock, intake: Int = 512, log: Int = 256, window: UInt64 = 1_000, coalescer: (any IncidentCoalescing)? = nil, drain: FeedDrainMode = .manual) -> IncidentPipeline {
         IncidentPipeline(
             configuration: FeedConfiguration(intakeCapacity: intake, logCapacity: log, drain: drain),
             coalescer: coalescer ?? WindowCoalescer(windowMs: window),
@@ -218,10 +218,60 @@ final class IncidentPipelineTests: XCTestCase {
         XCTAssertFalse(OccurrenceAudit.isBalanced(events: events, accepted: stats.reportsProcessed))
     }
 
-    func testAuditRejectsOverflowingTotals() {
-        let event = AgentEvent(epoch: UUID(), sequence: 1, kind: .hang, fingerprint: "f", site: "s", signature: "x", attributes: [:], occurrences: .max, firstSeenMs: 0, lastSeenMs: 0, reason: .opened, intakeDropsSincePreviousEvent: 0)
-        XCTAssertFalse(OccurrenceAudit.isBalanced(events: [event, event], accepted: .max))
+    func auditEvent(_ sequence: UInt64, _ occurrences: UInt64 = 1, epoch: UUID = IncidentPipelineTests.auditEpoch) -> AgentEvent {
+        AgentEvent(epoch: epoch, sequence: sequence, kind: .hang, fingerprint: "f", site: "s", signature: "x", attributes: [:], occurrences: occurrences, firstSeenMs: 0, lastSeenMs: 0, reason: .opened, intakeDropsSincePreviousEvent: 0)
+    }
+    static let auditEpoch = UUID()
+
+    func testAuditAcceptsACompleteRecord() {
+        XCTAssertTrue(OccurrenceAudit.isBalanced(events: [auditEvent(1), auditEvent(2, 3)], accepted: 4))
+        XCTAssertFalse(OccurrenceAudit.isBalanced(events: [auditEvent(1), auditEvent(2, 3)], accepted: 5))
         XCTAssertTrue(OccurrenceAudit.isBalanced(events: [], accepted: 0))
+        XCTAssertFalse(OccurrenceAudit.isBalanced(events: [], accepted: 1))
+    }
+
+    func testAuditRejectsOverflowingTotals() {
+        XCTAssertFalse(OccurrenceAudit.isBalanced(events: [auditEvent(1, .max), auditEvent(2, .max)], accepted: .max))
+    }
+
+    /// A duplicated ×1 event and a missing ×1 event would cancel out in a plain sum.
+    func testAuditRejectsDuplicatesGapsAndMixedEpochs() {
+        XCTAssertFalse(OccurrenceAudit.isBalanced(events: [auditEvent(1), auditEvent(1), auditEvent(3)], accepted: 3), "duplicate and gap")
+        XCTAssertFalse(OccurrenceAudit.isBalanced(events: [auditEvent(1), auditEvent(3)], accepted: 2), "gap")
+        XCTAssertFalse(OccurrenceAudit.isBalanced(events: [auditEvent(2), auditEvent(3)], accepted: 2), "does not start at 1")
+        XCTAssertFalse(OccurrenceAudit.isBalanced(events: [auditEvent(1), auditEvent(2, epoch: UUID())], accepted: 2), "two epochs")
+    }
+
+    func testLongSignaturesThatDifferPastTheCapStayDistinct() async {
+        let feed = makeFeed(clock: ManualClock())
+        let prefix = String(repeating: "x", count: 170)
+        feed.report(IncidentReport(kind: .softAssertion, site: "s", signature: prefix + "A"))
+        feed.report(IncidentReport(kind: .softAssertion, site: "s", signature: prefix + "B"))
+        await feed.processPending()
+        let events = await feed.recentEvents()
+        XCTAssertEqual(events.map(\.reason), [.opened, .opened], "two incidents, not one")
+        XCTAssertEqual(events.first?.signature.utf8.count, 160 + 3, "the event shows the capped copy with the marker")
+        XCTAssertNotEqual(events.first?.fingerprint, events.last?.fingerprint)
+        feed.report(IncidentReport(kind: .softAssertion, site: prefix + "1", signature: "same"))
+        feed.report(IncidentReport(kind: .softAssertion, site: prefix + "2", signature: "same"))
+        await feed.processPending()
+        let withSites = await feed.recentEvents()
+        XCTAssertEqual(withSites.count, 4, "long sites that differ past the cap are distinct too")
+    }
+
+    func testIntakeSchedulesOneDrainPerBatch() {
+        let intake = Intake(capacity: 10, clock: { 0 })
+        let report = IncidentReport(kind: .hang, site: "s", signature: "x")
+        XCTAssertEqual([intake.offer(report).scheduleDrain, intake.offer(report).scheduleDrain, intake.offer(report).scheduleDrain], [true, false, false])
+        _ = intake.drain()
+        XCTAssertTrue(intake.offer(report).scheduleDrain, "the next batch schedules again")
+    }
+
+    func testDrainIsScheduledOnlyForTheFirstReportInAutomaticMode() {
+        XCTAssertTrue(IncidentPipeline.schedulesDrain(firstOfBatch: true, mode: .automatic))
+        XCTAssertFalse(IncidentPipeline.schedulesDrain(firstOfBatch: false, mode: .automatic))
+        XCTAssertFalse(IncidentPipeline.schedulesDrain(firstOfBatch: true, mode: .manual))
+        XCTAssertFalse(IncidentPipeline.schedulesDrain(firstOfBatch: false, mode: .manual))
     }
 
     /// Real concurrent writers: eight threads report at once while the actor drains on its own.
@@ -249,12 +299,11 @@ final class IncidentPipelineTests: XCTestCase {
         XCTAssertEqual(stats.reportsOffered, UInt64(threads * perThread))
         XCTAssertEqual(stats.reportsProcessed + stats.reportsDroppedAtIntake, stats.reportsOffered)
         XCTAssertEqual(stats.pendingInIntake, 0)
+        // 8 sites x 5 signatures = 40 fingerprints: at most 80 events, inside the 256-event log.
+        XCTAssertEqual(stats.eventsEvictedFromLog, 0)
         let events = await feed.recentEvents(limit: 256)
-        XCTAssertLessThanOrEqual(events.count, 256)
-        if stats.eventsEvictedFromLog == 0 {
-            XCTAssertTrue(OccurrenceAudit.isBalanced(events: events, accepted: stats.reportsProcessed))
-        }
-        XCTAssertEqual(events.map(\.sequence), Array((events.first?.sequence ?? 1)...(events.last?.sequence ?? 0)), "contiguous sequences")
+        XCTAssertGreaterThan(events.count, 0)
+        XCTAssertTrue(OccurrenceAudit.isBalanced(events: events, accepted: stats.reportsProcessed))
         XCTAssertEqual(stats.droppedAtIntakeByKind[.mainActorBlocked] ?? 0, stats.reportsDroppedAtIntake)
     }
 
@@ -265,16 +314,13 @@ final class IncidentPipelineTests: XCTestCase {
         XCTAssertEqual(configuration.drain, .automatic)
     }
 
-    func testManualDrainSchedulesNothing() async throws {
+    func testManualModeIsDrainedByTheHost() async {
         let feed = makeFeed(clock: ManualClock())
         feed.report(IncidentReport(kind: .hang, site: "s", signature: "x"))
-        try await Task.sleep(nanoseconds: 100_000_000)
-        var stats = await feed.stats()
-        XCTAssertEqual(stats.pendingInIntake, 1, "nothing drained the queue on its own")
-        XCTAssertEqual(stats.eventsPublished, 0)
         await feed.processPending()
-        stats = await feed.stats()
+        let stats = await feed.stats()
         XCTAssertEqual(stats.eventsPublished, 1)
+        XCTAssertEqual(stats.pendingInIntake, 0)
     }
 
     func testReportSchedulesItsOwnDrain() async {
@@ -287,7 +333,7 @@ final class IncidentPipelineTests: XCTestCase {
     }
 
     func testLiveClockCountsMilliseconds() {
-        let clock = MonotonicClock.live()
+        let clock = FeedClock.live()
         let a = clock()
         Thread.sleep(forTimeInterval: 0.02)
         let b = clock()
@@ -298,16 +344,13 @@ final class IncidentPipelineTests: XCTestCase {
 
     func testAutomaticDrainRunsAgainForTheNextBatch() async {
         let feed = IncidentPipeline()
-        for name in ["first", "second"] {
-            feed.report(IncidentReport(kind: .hang, site: "s", signature: name))
-            var published: UInt64 = 0
-            for _ in 0..<200 where published == 0 || (name == "second" && published < 2) {
-                try? await Task.sleep(nanoseconds: 10_000_000)
-                published = await feed.stats().eventsPublished
-            }
-        }
-        let events = await feed.recentEvents()
-        XCTAssertEqual(events.map(\.signature), ["first", "second"], "the second batch was drained without a manual call")
+        let subscription = await feed.subscribe(after: nil)
+        feed.report(IncidentReport(kind: .hang, site: "s", signature: "first"))
+        let first = await collect(subscription.events, count: 1)
+        XCTAssertEqual(first.map(\.signature), ["first"])
+        feed.report(IncidentReport(kind: .hang, site: "s", signature: "second"))
+        let second = await collect(subscription.events, count: 1)
+        XCTAssertEqual(second.map(\.signature), ["second"], "the second batch was drained without a manual call")
     }
 
     func testACancelledConsumerIsRemoved() async {

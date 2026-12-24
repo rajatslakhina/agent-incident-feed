@@ -52,9 +52,19 @@ public struct AgentEvent: Sendable, Equatable, Codable {
         return try encoder.encode(self)
     }
 
+    /// Decodes one event and refuses any `schemaVersion` other than `currentSchemaVersion`, so a
+    /// consumer never reads a newer shape as if it were this one.
     public static func decode(_ data: Data) throws -> AgentEvent {
-        try JSONDecoder().decode(AgentEvent.self, from: data)
+        let event = try JSONDecoder().decode(AgentEvent.self, from: data)
+        guard event.schemaVersion == currentSchemaVersion else {
+            throw AgentEventDecodingError.unsupportedSchemaVersion(event.schemaVersion)
+        }
+        return event
     }
+}
+
+public enum AgentEventDecodingError: Error, Equatable {
+    case unsupportedSchemaVersion(Int)
 }
 
 /// "I have seen everything up to and including this event."
@@ -69,7 +79,7 @@ public struct EventCursor: Sendable, Hashable, Codable {
 }
 
 /// What a (re)subscribing agent gets before live events start.
-public struct Replay: Sendable, Equatable {
+public struct FeedReplay: Sendable, Equatable {
     /// Retained events after the cursor, oldest first.
     public let events: [AgentEvent]
     /// Events after the cursor that were already evicted from the log, so the agent knows
@@ -127,7 +137,7 @@ struct EventRing: Sendable {
 
     var oldestRetainedSequence: UInt64? { ordered.first?.sequence }
 
-    func replay(after cursor: EventCursor?, epoch: UUID) -> Replay {
+    func replay(after cursor: EventCursor?, epoch: UUID) -> FeedReplay {
         var after: UInt64 = 0
         var epochChanged = false
         if let cursor {
@@ -144,7 +154,7 @@ struct EventRing: Sendable {
         // Sequences strictly between `after` and `oldest` were evicted. Written without `after + 1`
         // so a forged cursor at UInt64.max cannot trap.
         let missed: UInt64 = oldest > after ? oldest - after - 1 : 0
-        return Replay(events: events, missed: missed, epochChanged: epochChanged)
+        return FeedReplay(events: events, missed: missed, epochChanged: epochChanged)
     }
 
     func newest(_ limit: Int) -> [AgentEvent] {
@@ -153,14 +163,22 @@ struct EventRing: Sendable {
 }
 
 /// Checks the coalescer's one promise: after `flush()`, the occurrences in the published events
-/// add up to exactly the number of reports the feed accepted. Not one lost, not one counted twice.
+/// add up to exactly the number of reports the pipeline processed. Not one lost, not one counted twice.
+///
+/// It only accepts a complete record: one epoch, sequences 1, 2, 3 … with no gap and no
+/// duplicate. Anything else (a replay that missed events, a mix of launches) is not balanced,
+/// because a duplicated ×1 event and a missing ×1 event would otherwise cancel out.
 public enum OccurrenceAudit {
     public static func isBalanced(events: [AgentEvent], accepted: UInt64) -> Bool {
+        guard let epoch = events.first?.epoch else { return accepted == 0 }
         var total: UInt64 = 0
+        var expected: UInt64 = 1
         for event in events {
+            guard event.epoch == epoch, event.sequence == expected else { return false }
             let (sum, overflow) = total.addingReportingOverflow(event.occurrences)
             if overflow { return false }
             total = sum
+            expected = Saturating.add(expected, 1)
         }
         return total == accepted
     }
