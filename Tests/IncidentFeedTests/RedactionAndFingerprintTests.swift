@@ -124,6 +124,25 @@ final class URLShapeTests: XCTestCase {
         XCTAssertEqual(EndpointShape.shape(segment: "a%2540b.co"), "{redacted}")
         XCTAssertEqual(EndpointShape.shape(segment: "%31%32%33"), "{n}", "an encoded number is a number")
         XCTAssertEqual(EndpointShape.fullyDecoded("%252540"), "@")
+        XCTAssertEqual(EndpointShape.fullyDecoded("%6a%6A%4F%4f"), "jjOO", "lower- and upper-case hex")
+        XCTAssertEqual(EndpointShape.fullyDecoded("%4"), "%4", "an escape cut short at the end is kept")
+    }
+
+    func testMalformedEscapesDeepEncodingAndLookalikeAtSignsAreRedacted() {
+        XCTAssertEqual(EndpointShape.shape(of: "https://example.com/u/a%40b.co%ZZ/x"), "example.com/u/{redacted}/x", "a malformed escape does not stop decoding")
+        XCTAssertEqual(EndpointShape.shape(of: "/u/a%40b.co%/x"), "/u/{redacted}/x", "a trailing % does not stop decoding")
+        XCTAssertEqual(EndpointShape.shape(segment: "a%2525252540b.co"), "{redacted}", "five levels of encoding")
+        XCTAssertEqual(EndpointShape.shape(segment: "a＠b.co"), "{redacted}", "fullwidth at sign")
+        XCTAssertEqual(EndpointShape.shape(segment: "a%EF%BC%A0b.co"), "{redacted}", "encoded fullwidth at sign")
+        XCTAssertEqual(EndpointShape.shape(segment: "a﹫b.co"), "{redacted}", "small at sign")
+        let seventeenLevels = "a%" + String(repeating: "25", count: 16) + "40b"
+        XCTAssertNil(EndpointShape.fullyDecoded(seventeenLevels), "still changing after 16 passes")
+        XCTAssertEqual(EndpointShape.shape(segment: seventeenLevels), "{redacted}", "fails closed")
+        XCTAssertNotNil(EndpointShape.fullyDecoded("a%" + String(repeating: "25", count: 14) + "40b"), "15 passes still decode")
+    }
+
+    func testASchemeWithoutAHostFailsClosed() {
+        XCTAssertEqual(EndpointShape.shape(of: "file:///Users/rajat/secret.txt"), "{unparsable}")
     }
 
     func testAPathStartingWithSlashHasNoHost() {
@@ -220,6 +239,7 @@ final class RedactionTests: XCTestCase {
         XCTAssertEqual(RedactionPolicy.utf8Width("\u{7F}"), 1)
         XCTAssertEqual(RedactionPolicy.utf8Width("\u{80}"), 2)
         XCTAssertEqual(RedactionPolicy.utf8Width("\u{7FF}"), 2)
+        XCTAssertEqual(RedactionPolicy.utf8Width("\u{801}"), 3)
         XCTAssertEqual(RedactionPolicy.utf8Width("\u{800}"), 3)
         XCTAssertEqual(RedactionPolicy.utf8Width("\u{FFFF}"), 3)
         XCTAssertEqual(RedactionPolicy.utf8Width("\u{10000}"), 4)

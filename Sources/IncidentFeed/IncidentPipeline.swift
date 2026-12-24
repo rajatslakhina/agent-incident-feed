@@ -130,6 +130,24 @@ final class Intake: @unchecked Sendable {
     }
 }
 
+/// What `flush()` returns: the events still in the log and the counters, read together.
+public struct FlushSnapshot: Sendable, Equatable {
+    public let retainedEvents: [AgentEvent]
+    public let reportsProcessed: UInt64
+    public let eventsEvictedFromLog: UInt64
+
+    public init(retainedEvents: [AgentEvent], reportsProcessed: UInt64, eventsEvictedFromLog: UInt64) {
+        self.retainedEvents = retainedEvents
+        self.reportsProcessed = reportsProcessed
+        self.eventsEvictedFromLog = eventsEvictedFromLog
+    }
+
+    /// `OccurrenceAudit` over the snapshot; false when events were evicted (the record is incomplete).
+    public var isBalanced: Bool {
+        eventsEvictedFromLog == 0 && OccurrenceAudit.isBalanced(events: retainedEvents, accepted: reportsProcessed)
+    }
+}
+
 /// A live event stream for one subscriber, plus what it missed while away.
 public struct FeedSubscription: Sendable {
     public let id: UUID
@@ -150,7 +168,7 @@ public struct FeedSubscription: Sendable {
 ///
 /// Debug builds only. An in-process MCP server (or any transport) subscribes, forwards each
 /// `AgentEvent` to the agent, and remembers the last `cursor` it forwarded, so after a reconnect
-/// it resumes with `subscribe(after:)` and learns exactly what it missed.
+/// it resumes with `subscribe(after:)` and learns exactly how many events it missed within the same app launch.
 public actor IncidentPipeline {
     public nonisolated let epoch: UUID
     public nonisolated let configuration: FeedConfiguration
@@ -252,9 +270,13 @@ public actor IncidentPipeline {
 
     /// Processes pending reports, then closes every open window. After this,
     /// `OccurrenceAudit.isBalanced(events:accepted:)` holds for the published events.
-    public func flush() {
+    /// The returned snapshot is taken in the same actor step, so the events and the count it
+    /// holds belong together (no `tick()` can run in between).
+    @discardableResult
+    public func flush() -> FlushSnapshot {
         processPending()
         publish(coalescer.flushAll())
+        return FlushSnapshot(retainedEvents: ring.newest(ring.count), reportsProcessed: processed, eventsEvictedFromLog: ring.evicted)
     }
 
     /// Subscribes from `cursor` (nil: from the start of what the log retains). The replay and the

@@ -131,7 +131,8 @@ public enum EndpointShape {
             .split(separator: "/", omittingEmptySubsequences: true)
             .map { shape(segment: String($0)) }
         let path = "/" + segments.joined(separator: "/")
-        guard let host = components.host else { return path }
+        // A scheme with no host (`file:///Users/…`) fails closed: its path is local, not an endpoint.
+        guard let host = components.host, !host.isEmpty else { return "{unparsable}" }
         return host.lowercased() + path
     }
 
@@ -156,30 +157,63 @@ public enum EndpointShape {
     }
 
     /// `{n}` all digits, `{uuid}` a UUID, `{hex}` 16+ hex digits, `{redacted}` anything with `@`
-    /// (an email), `{token}` 12+ characters containing a digit, `{long}` over 32 bytes. The rules
-    /// are matched on the percent-decoded segment (decoded until it stops changing, so `%40` and a
-    /// re-encoded `%2540` are both `@`). Otherwise the segment is kept as it was.
+    /// (an email, including the fullwidth and small `＠` `﹫`), `{token}` 12+ characters containing a
+    /// digit, `{long}` over 32 bytes. The rules are matched on the percent-decoded segment: every
+    /// valid `%XX` is decoded (malformed ones are left as they are), repeatedly until the value
+    /// stops changing, so `%40`, `%2540` and `a%40b%ZZ` all contain `@`. A segment still changing
+    /// after 16 passes fails closed as `{redacted}`. Otherwise the segment is kept as it was.
     public static func shape(segment raw: String) -> String {
-        let segment = fullyDecoded(raw)
+        guard let segment = fullyDecoded(raw) else { return "{redacted}" }
         let scalars = segment.unicodeScalars
         if !scalars.isEmpty, scalars.allSatisfy({ ("0"..."9").contains($0) }) { return "{n}" }
         if UUID(uuidString: segment) != nil { return "{uuid}" }
-        if segment.contains("@") { return "{redacted}" }
+        if segment.contains("@") || segment.contains("＠") || segment.contains("﹫") { return "{redacted}" }
         if scalars.count >= 16, scalars.allSatisfy({ $0.properties.isASCIIHexDigit }) { return "{hex}" }
         if scalars.count >= 12, scalars.contains(where: { ("0"..."9").contains($0) }) { return "{token}" }
         if segment.utf8.count > 32 { return "{long}" }
         return raw
     }
 
-    /// Percent-decodes until the value stops changing (at most 4 times; Foundation re-encodes `%`
-    /// as `%25` when it repairs a URL with invalid characters).
-    static func fullyDecoded(_ value: String) -> String {
+    /// Decodes valid `%XX` escapes until the value stops changing (Foundation re-encodes `%` as
+    /// `%25` when it repairs a URL with invalid characters). Returns nil if it is still changing
+    /// after 16 passes, so the caller can fail closed.
+    static func fullyDecoded(_ value: String) -> String? {
         var current = value
-        for _ in 0..<4 {
-            guard let decoded = current.removingPercentEncoding, decoded != current else { break }
+        for _ in 0..<16 {
+            let decoded = decodeValidEscapes(current)
+            if decoded == current { return current }
             current = decoded
         }
-        return current
+        return nil
+    }
+
+    /// One pass: each `%` followed by two hex digits becomes that byte; anything else is kept.
+    /// Invalid UTF-8 that results is replaced with U+FFFD.
+    static func decodeValidEscapes(_ value: String) -> String {
+        let bytes = Array(value.utf8)
+        var out: [UInt8] = []
+        out.reserveCapacity(bytes.count)
+        var index = 0
+        while index < bytes.count {
+            if bytes[index] == UInt8(ascii: "%"), index + 2 < bytes.count,
+               let high = hexValue(bytes[index + 1]), let low = hexValue(bytes[index + 2]) {
+                out.append(high << 4 | low)
+                index += 3
+            } else {
+                out.append(bytes[index])
+                index += 1
+            }
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    static func hexValue(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case UInt8(ascii: "0")...UInt8(ascii: "9"): return byte - UInt8(ascii: "0")
+        case UInt8(ascii: "a")...UInt8(ascii: "f"): return byte - UInt8(ascii: "a") + 10
+        case UInt8(ascii: "A")...UInt8(ascii: "F"): return byte - UInt8(ascii: "A") + 10
+        default: return nil
+        }
     }
 }
 #endif

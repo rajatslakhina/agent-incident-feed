@@ -188,12 +188,14 @@ final class DrainRecorder: @unchecked Sendable {
     }
 }
 
-/// The README's transport loop, verbatim except that `forward` records the sequence, the loop
+/// The README's transport loop, verbatim except that `forward` records the sequence, `tellAgent`
+/// records what it was told, `persist` records the cursor, the loop
 /// stops after `stopAfter` forwarded events (a real transport runs until it is cancelled), and
 /// `afterFirstSubscribe` runs once between the first subscribe and the first read, so a test can
 /// publish a burst while nothing is consuming (a deterministic buffer overflow).
-func readmeTransportLoop(_ incidents: IncidentPipeline, from saved: EventCursor?, bufferLimit: Int, stopAfter: Int, afterFirstSubscribe: () async -> Void = {}) async -> (forwarded: [UInt64], resubscribes: Int) {
+func readmeTransportLoop(_ incidents: IncidentPipeline, from saved: EventCursor?, bufferLimit: Int, stopAfter: Int, afterFirstSubscribe: () async -> Void = {}) async -> (forwarded: [UInt64], resubscribes: Int, told: [String]) {
     var forwarded: [UInt64] = []
+    var told: [String] = []
     var persisted: EventCursor? = nil
     defer { _ = persisted }
     var resubscribes = -1
@@ -202,6 +204,10 @@ func readmeTransportLoop(_ incidents: IncidentPipeline, from saved: EventCursor?
         resubscribes += 1
         let subscription = await incidents.subscribe(after: cursor, bufferLimit: bufferLimit)
         if resubscribes == 0 { await afterFirstSubscribe() }
+        let replay = subscription.replay
+        if replay.missed > 0 || replay.epochChanged {
+            told.append("missed \(replay.missed)" + (replay.epochChanged ? ", new launch" : ""))
+        }
         var expected = (subscription.replay.events.last?.sequence ?? subscription.replay.headSequence) &+ 1
         for event in subscription.replay.events {
             forwarded.append(event.sequence)
@@ -210,7 +216,7 @@ func readmeTransportLoop(_ incidents: IncidentPipeline, from saved: EventCursor?
         }
         if forwarded.count >= stopAfter {
             await incidents.unsubscribe(subscription.id)
-            return (forwarded, resubscribes)
+            return (forwarded, resubscribes, told)
         }
         var gap = false
         for await event in subscription.events {
@@ -222,7 +228,7 @@ func readmeTransportLoop(_ incidents: IncidentPipeline, from saved: EventCursor?
             if forwarded.count >= stopAfter { break }
         }
         await incidents.unsubscribe(subscription.id)
-        if !gap { return (forwarded, resubscribes) }
+        if !gap { return (forwarded, resubscribes, told) }
     }
 }
 

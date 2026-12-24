@@ -314,6 +314,38 @@ final class IncidentPipelineTests: XCTestCase {
         XCTAssertEqual(stats.droppedAtIntakeByKind[.mainActorBlocked] ?? 0, stats.reportsDroppedAtIntake)
     }
 
+    func testAHugeLogCapacityDoesNotTrapOrAllocateUpFront() async {
+        let feed = IncidentPipeline(configuration: FeedConfiguration(logCapacity: .max, drain: .manual), clock: ManualClock().closure)
+        feed.report(IncidentReport(kind: .hang, site: "s", signature: "x"))
+        await feed.processPending()
+        let count = await feed.recentEvents().count
+        XCTAssertEqual(count, 1)
+    }
+
+    func testFlushReturnsASnapshotTakenInTheSameStep() async {
+        let feed = makeFeed(clock: ManualClock(), window: 60_000)
+        for _ in 0..<5 { feed.report(IncidentReport(kind: .hang, site: "s", signature: "x")) }
+        let snapshot = await feed.flush()
+        XCTAssertEqual(snapshot.reportsProcessed, 5)
+        XCTAssertEqual(snapshot.retainedEvents.map(\.occurrences), [1, 4])
+        XCTAssertTrue(snapshot.isBalanced)
+        XCTAssertFalse(FlushSnapshot(retainedEvents: snapshot.retainedEvents, reportsProcessed: 5, eventsEvictedFromLog: 1).isBalanced, "an incomplete record is not balanced")
+    }
+
+    func testTheReadmeTransportLoopTellsTheAgentWhatWasEvicted() async {
+        let feed = makeFeed(clock: ManualClock(), log: 4)
+        for i in 0..<10 { feed.report(IncidentReport(kind: .hang, site: "s", signature: "e\(i)")) }
+        await feed.processPending()
+        let stale = EventCursor(epoch: feed.epoch, sequence: 2)
+        let outcome = await bounded { await readmeTransportLoop(feed, from: stale, bufferLimit: 64, stopAfter: 4) }
+        guard let result = outcome else { return XCTFail("the loop did not finish") }
+        XCTAssertEqual(result.forwarded, [7, 8, 9, 10])
+        XCTAssertEqual(result.told, ["missed 4"], "3, 4, 5 and 6 were evicted; told once")
+        let otherLaunch = EventCursor(epoch: UUID(), sequence: 9)
+        let second = await bounded { await readmeTransportLoop(feed, from: otherLaunch, bufferLimit: 64, stopAfter: 4) }
+        XCTAssertEqual(second?.told, ["missed 6, new launch"])
+    }
+
     func testConfigurationClamps() {
         let configuration = FeedConfiguration(intakeCapacity: 0, logCapacity: -1)
         XCTAssertEqual(configuration.intakeCapacity, 1)

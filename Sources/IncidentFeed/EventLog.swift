@@ -114,7 +114,8 @@ struct EventRing: Sendable {
     /// `capacity` is clamped to at least 1, so the modulo below never divides by zero.
     init(capacity: Int) {
         self.capacity = max(1, capacity)
-        buffer.reserveCapacity(self.capacity)
+        // Reserve lazily beyond a small start, so a huge capacity cannot trap or allocate up front.
+        buffer.reserveCapacity(min(self.capacity, 1_024))
     }
 
     var count: Int { buffer.count }

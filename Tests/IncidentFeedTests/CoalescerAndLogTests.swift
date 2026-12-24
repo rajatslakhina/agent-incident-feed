@@ -31,6 +31,15 @@ final class WindowCoalescerTests: XCTestCase {
         XCTAssertEqual(events.reduce(0) { $0 + $1.occurrences }, 100)
     }
 
+    func testTheSummaryCarriesTheNewestAttributes() {
+        var coalescer = WindowCoalescer(windowMs: 100)
+        for (ms, at) in [("10", UInt64(0)), ("20", 1), ("30", 2)] {
+            let o = occurrence(at: at)
+            _ = coalescer.ingest(IncidentOccurrence(fingerprint: o.fingerprint, kind: o.kind, site: o.site, signature: o.signature, attributes: ["durationMs": ms], atMs: at))
+        }
+        XCTAssertEqual(coalescer.sweep(nowMs: 100).first?.attributes, ["durationMs": "30"])
+    }
+
     func testWindowBoundaryIsExactlyWindowMs() {
         var coalescer = WindowCoalescer(windowMs: 100)
         _ = coalescer.ingest(occurrence(at: 0))
