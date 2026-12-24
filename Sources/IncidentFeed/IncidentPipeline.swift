@@ -128,11 +128,18 @@ final class Intake: @unchecked Sendable {
 }
 
 /// A live event stream for one subscriber, plus what it missed while away.
-public struct Subscription: Sendable {
+public struct FeedSubscription: Sendable {
     public let id: UUID
     /// Delivered before anything in `events`; together they have no gap and no duplicate.
     public let replay: Replay
     public let events: AsyncStream<AgentEvent>
+
+    /// Public so a transport can be tested against a hand-made subscription.
+    public init(id: UUID, replay: Replay, events: AsyncStream<AgentEvent>) {
+        self.id = id
+        self.replay = replay
+        self.events = events
+    }
 }
 
 /// The pipeline: intake → redaction → fingerprint → coalescing → sequenced log → subscribers.
@@ -140,7 +147,7 @@ public struct Subscription: Sendable {
 /// Debug builds only. An in-process MCP server (or any transport) subscribes, forwards each
 /// `AgentEvent` to the agent, and remembers the last `cursor` it forwarded, so after a reconnect
 /// it resumes with `subscribe(after:)` and learns exactly what it missed.
-public actor IncidentFeed {
+public actor IncidentPipeline {
     public nonisolated let epoch: UUID
     public nonisolated let configuration: FeedConfiguration
     private nonisolated let intake: Intake
@@ -226,7 +233,7 @@ public actor IncidentFeed {
     /// `bufferLimit` (clamped to at least 1) bounds how many undelivered events this subscriber
     /// may hold. When it is full the oldest undelivered event is dropped and counted in
     /// `FeedStats.subscriberDrops`; the gap shows as a jump in `sequence`.
-    public func subscribe(after cursor: EventCursor?, bufferLimit: Int = 64) -> Subscription {
+    public func subscribe(after cursor: EventCursor?, bufferLimit: Int = 64) -> FeedSubscription {
         let id = UUID()
         let replay = ring.replay(after: cursor, epoch: epoch)
         let (stream, continuation) = AsyncStream<AgentEvent>.makeStream(bufferingPolicy: .bufferingNewest(max(1, bufferLimit)))
@@ -235,7 +242,7 @@ public actor IncidentFeed {
             Task { await feed.removeSubscriber(id) }
         }
         subscribers[id] = Subscriber(continuation: continuation)
-        return Subscription(id: id, replay: replay, events: stream)
+        return FeedSubscription(id: id, replay: replay, events: stream)
     }
 
     public func unsubscribe(_ id: UUID) {

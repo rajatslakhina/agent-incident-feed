@@ -5,15 +5,13 @@
 import Foundation
 
 /// What went wrong. The raw values are the event names an agent subscribes to.
-public enum IncidentKind: String, Sendable, Codable, CaseIterable, Comparable {
+public enum IncidentKind: String, Sendable, Codable, CaseIterable {
     case hang = "hang.detected"
     case mainActorBlocked = "mainActor.blocked"
     case serverError = "network.5xx"
     case decodeFailed = "decode.failed"
     case memoryWarning = "memory.warning"
     case softAssertion = "assertion.soft"
-
-    public static func < (lhs: IncidentKind, rhs: IncidentKind) -> Bool { lhs.rawValue < rhs.rawValue }
 }
 
 /// One raw report from app code, before redaction and coalescing.

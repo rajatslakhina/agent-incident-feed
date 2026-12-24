@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to a pull request cancels its older run. Pushes to main each get their own group,
+# so the run on a commit that will be released is never cancelled by a later commit.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  macos:
+    name: Build, test and release gate (macOS, warnings are errors)
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: xcodebuild -version && swift --version
+      # Logs go to $RUNNER_TEMP, outside the checkout, and are kept even when a step fails.
+      - name: Build (Debug)
+        run: |
+          set -o pipefail
+          swift build -Xswiftc -warnings-as-errors 2>&1 | tee "$RUNNER_TEMP/build.log"
+      - name: Build (Release)
+        run: |
+          set -o pipefail
+          swift build -c release -Xswiftc -warnings-as-errors 2>&1 | tee "$RUNNER_TEMP/build-release.log"
+      - name: Test
+        run: |
+          set -o pipefail
+          swift test -Xswiftc -warnings-as-errors 2>&1 | tee "$RUNNER_TEMP/test.log"
+      # No IncidentFeed symbol or event-name string in Release objects; at least one in Debug.
+      - name: Release gate
+        run: |
+          set -o pipefail
+          bash scripts/check-release-strip.sh 2>&1 | tee "$RUNNER_TEMP/release-gate.log"
+      # The gate must fail when a source file is added without the #if DEBUG wrapper.
+      - name: Release gate self-test
+        run: |
+          set -o pipefail
+          bash scripts/check-release-strip-selftest.sh 2>&1 | tee "$RUNNER_TEMP/release-gate-selftest.log"
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-logs
+          path: ${{ runner.temp }}/*.log
+
+  ios:
+    name: Build for iOS Simulator
+    # One job after the other: macOS runners are scarce, and parallel macOS jobs were often not
+    # acquired at all.
+    needs: macos
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # `generic/platform=iOS Simulator`, never a named device: a compile-only check needs no
+      # simulator runtime, and the runtimes installed on a runner image change.
+      - name: Build
+        run: |
+          set -o pipefail
+          xcodebuild build -scheme IncidentFeed -destination 'generic/platform=iOS Simulator' SWIFT_TREAT_WARNINGS_AS_ERRORS=YES 2>&1 | tee "$RUNNER_TEMP/ios-build.log"
+      - name: Keep the iOS build logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-logs
+          path: ${{ runner.temp }}/*.log
+
+  xcode16:
+    name: Build and test with the oldest supported toolchain (macOS 15 runner, Xcode 16.4)
+    # Both READMEs say Xcode 16.4 or later, and the demo CI runs on macos-15, so the library
+    # must compile and pass there too, not only on the newest compiler.
+    needs: ios
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Select Xcode 16.4 explicitly and fail unless it is what runs, so this job proves the
+      # oldest toolchain the READMEs claim rather than whatever the image defaults to.
+      - name: Select Xcode 16.4
+        run: |
+          sudo xcode-select -s /Applications/Xcode_16.4.app
+          xcodebuild -version | head -1 | grep -q '^Xcode 16.4' || { xcodebuild -version; exit 1; }
+          xcodebuild -version && swift --version
+      - name: Build, test and release gate
+        run: |
+          set -o pipefail
+          swift build -Xswiftc -warnings-as-errors 2>&1 | tee "$RUNNER_TEMP/xcode16-build.log"
+          swift test -Xswiftc -warnings-as-errors 2>&1 | tee "$RUNNER_TEMP/xcode16-test.log"
+          bash scripts/check-release-strip.sh 2>&1 | tee "$RUNNER_TEMP/xcode16-release-gate.log"
+      - name: Build for iOS Simulator
+        run: |
+          set -o pipefail
+          xcodebuild build -scheme IncidentFeed -destination 'generic/platform=iOS Simulator' SWIFT_TREAT_WARNINGS_AS_ERRORS=YES 2>&1 | tee "$RUNNER_TEMP/xcode16-ios-build.log"
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: xcode16-logs
+          path: ${{ runner.temp }}/*.log

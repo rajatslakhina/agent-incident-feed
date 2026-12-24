@@ -6,7 +6,7 @@ public struct AgentEvent: Sendable, Equatable, Codable {
     public static let currentSchemaVersion = 1
 
     public let schemaVersion: Int
-    /// Random per `IncidentFeed` instance, so a new app launch is a new epoch. Sequence numbers
+    /// Random per `IncidentPipeline` instance, so a new app launch is a new epoch. Sequence numbers
     /// only mean something inside one epoch.
     public let epoch: UUID
     /// 1, 2, 3 … with no gaps inside an epoch. A jump in the numbers a subscriber sees means it

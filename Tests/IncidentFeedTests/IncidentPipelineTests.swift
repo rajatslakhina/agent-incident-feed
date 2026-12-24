@@ -2,10 +2,10 @@ import Foundation
 import XCTest
 @testable import IncidentFeed
 
-final class IncidentFeedTests: XCTestCase {
+final class IncidentPipelineTests: XCTestCase {
     /// `.manual` drain, so each test decides exactly when the queue is processed.
-    func makeFeed(clock: ManualClock, intake: Int = 512, log: Int = 256, window: UInt64 = 1_000, coalescer: (any IncidentCoalescing)? = nil, drain: DrainMode = .manual) -> IncidentFeed {
-        IncidentFeed(
+    func makeFeed(clock: ManualClock, intake: Int = 512, log: Int = 256, window: UInt64 = 1_000, coalescer: (any IncidentCoalescing)? = nil, drain: DrainMode = .manual) -> IncidentPipeline {
+        IncidentPipeline(
             configuration: FeedConfiguration(intakeCapacity: intake, logCapacity: log, drain: drain),
             coalescer: coalescer ?? WindowCoalescer(windowMs: window),
             clock: clock.closure
@@ -132,11 +132,11 @@ final class IncidentFeedTests: XCTestCase {
     }
 
     func testCursorFromAPreviousLaunchIsFlagged() async {
-        let previous = IncidentFeed(configuration: FeedConfiguration(drain: .manual), clock: ManualClock().closure)
+        let previous = IncidentPipeline(configuration: FeedConfiguration(drain: .manual), clock: ManualClock().closure)
         previous.report(IncidentReport(kind: .hang, site: "s", signature: "A"))
         await previous.processPending()
         guard let cursor = await previous.recentEvents().last?.cursor else { return XCTFail("no events") }
-        let relaunched = IncidentFeed(configuration: FeedConfiguration(drain: .manual), clock: ManualClock().closure)
+        let relaunched = IncidentPipeline(configuration: FeedConfiguration(drain: .manual), clock: ManualClock().closure)
         XCTAssertNotEqual(previous.epoch, relaunched.epoch)
         let subscription = await relaunched.subscribe(after: cursor)
         XCTAssertTrue(subscription.replay.epochChanged)
@@ -275,7 +275,7 @@ final class IncidentFeedTests: XCTestCase {
     }
 
     func testReportSchedulesItsOwnDrain() async {
-        let feed = IncidentFeed()
+        let feed = IncidentPipeline()
         feed.report(IncidentReport(kind: .hang, site: "s", signature: "x"))
         // No processPending() call: the scheduled drain must run on its own.
         let subscription = await feed.subscribe(after: nil)
@@ -294,7 +294,7 @@ final class IncidentFeedTests: XCTestCase {
     }
 
     func testAutomaticDrainRunsAgainForTheNextBatch() async {
-        let feed = IncidentFeed()
+        let feed = IncidentPipeline()
         for name in ["first", "second"] {
             feed.report(IncidentReport(kind: .hang, site: "s", signature: name))
             var published: UInt64 = 0

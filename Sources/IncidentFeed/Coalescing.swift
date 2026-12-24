@@ -31,7 +31,7 @@ public enum EmissionReason: String, Sendable, Codable, Equatable {
     /// The coalescer was tracking its maximum number of fingerprints and dropped the least
     /// recently seen one to make room; its pending count is sent rather than lost.
     case evicted
-    /// `IncidentFeed.flush()` closed every open window early.
+    /// `IncidentPipeline.flush()` closed every open window early.
     case flushed
 }
 
@@ -63,7 +63,7 @@ public struct Emission: Sendable, Equatable {
     }
 }
 
-/// The coalescing strategy behind an `IncidentFeed`. Swap it to change the policy (token bucket,
+/// The coalescing strategy behind an `IncidentPipeline`. Swap it to change the policy (token bucket,
 /// exponential back-off); `OccurrenceAudit` checks any implementation keeps the counts honest.
 public protocol IncidentCoalescing: Sendable {
     /// Called once per accepted report, in intake order.
