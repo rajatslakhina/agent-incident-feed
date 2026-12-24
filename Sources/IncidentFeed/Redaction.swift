@@ -147,7 +147,7 @@ public enum EndpointShape {
     }
 
     /// `{n}` all digits, `{uuid}` a UUID, `{hex}` 16+ hex digits, `{redacted}` anything with `@`
-    /// or `%40` (an email), `{token}` 12+ characters mixing letters and digits, `{long}` over
+    /// or `%40` (an email), `{token}` 12+ characters containing a digit, `{long}` over
     /// 32 bytes. Otherwise kept (placeholders such as `{n}` are kept, which makes shaping idempotent).
     public static func shape(segment: String) -> String {
         let scalars = segment.unicodeScalars
@@ -155,8 +155,7 @@ public enum EndpointShape {
         if UUID(uuidString: segment) != nil { return "{uuid}" }
         if segment.contains("@") || segment.contains("%40") { return "{redacted}" }
         if scalars.count >= 16, scalars.allSatisfy({ $0.properties.isASCIIHexDigit }) { return "{hex}" }
-        if scalars.count >= 12, scalars.contains(where: { ("0"..."9").contains($0) }),
-           scalars.contains(where: { $0.properties.isAlphabetic }) { return "{token}" }
+        if scalars.count >= 12, scalars.contains(where: { ("0"..."9").contains($0) }) { return "{token}" }
         if segment.utf8.count > 32 { return "{long}" }
         return segment
     }

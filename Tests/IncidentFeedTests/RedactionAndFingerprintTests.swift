@@ -89,9 +89,10 @@ final class URLShapeTests: XCTestCase {
 
     func testTokenRule() {
         XCTAssertEqual(EndpointShape.shape(segment: "Ab3dE9fGh2JkLmN0pQrS"), "{token}")
-        XCTAssertEqual(EndpointShape.shape(segment: "abc123def456"), "{token}", "12 characters mixing letters and digits")
+        XCTAssertEqual(EndpointShape.shape(segment: "abc123def456"), "{token}", "12 characters containing a digit")
+        XCTAssertEqual(EndpointShape.shape(segment: "1234-5678-9012"), "{token}", "digits with punctuation (card- or phone-like)")
         XCTAssertEqual(EndpointShape.shape(segment: "abc123def45"), "abc123def45", "11 characters is below the threshold")
-        XCTAssertEqual(EndpointShape.shape(segment: "abcdefghijkl"), "abcdefghijkl", "letters only is kept")
+        XCTAssertEqual(EndpointShape.shape(segment: "abcdefghijkl"), "abcdefghijkl", "no digit: kept")
     }
 
     /// Pins the stated limit: slugs and usernames are not ids, so they are kept.

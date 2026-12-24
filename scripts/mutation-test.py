@@ -41,7 +41,7 @@ MUTANTS = [
     (S + "Redaction.swift", ".privateUse, .unassigned:", ".unassigned:", "private-use scalars replaced"),
     (S + "Redaction.swift", ".privateUse, .unassigned:", ".privateUse:", "unassigned scalars replaced"),
     (S + "Redaction.swift", "if scalars.count >= 12, scalars.contains", "if scalars.count > 12, scalars.contains", "token length boundary"),
-    (S + "Redaction.swift", "scalars.contains(where: { $0.properties.isAlphabetic })", "true", "token needs a letter"),
+    (S + "Redaction.swift", "if scalars.count >= 12, scalars.contains(where: { (\"0\"...\"9\").contains($0) }) {", "if scalars.count >= 12 {", "token needs a digit"),
     (S + "Redaction.swift", "        guard raw.contains(\"://\") else { return shape(schemeless: raw) }\n", "", "schemeless input (idempotence)"),
     (S + "Redaction.swift", "if !trimmed.hasPrefix(\"/\"), let first = segments.first, first.contains(\".\") {", "if !trimmed.hasPrefix(\"/\"), let first = segments.first {", "schemeless host needs a dot"),
     (S + "Redaction.swift", "            guard !first.contains(\"@\"), !first.contains(\":\") else { return \"{unparsable}\" }\n", "", "schemeless user info or port fails closed"),
